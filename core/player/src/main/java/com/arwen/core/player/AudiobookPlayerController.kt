@@ -21,6 +21,7 @@ import com.arwen.core.database.preferences.ReaderTheme
 import com.arwen.core.ebook.ChapterNode
 import com.arwen.core.ebook.EbookRepository
 import com.arwen.core.ebook.ExtractedBlock
+import com.arwen.core.tts.ItalianTextNormalizer
 import com.arwen.core.tts.ItalianVoice
 import com.arwen.core.tts.KokoroTtsSynthesizer
 import com.arwen.core.tts.ProsodicSentenceChunker
@@ -160,6 +161,7 @@ class AudiobookPlayerController @Inject constructor(
 
     private var lastPausedAtEpochMs: Long? = null
     private var queuedSentenceIndices: MutableList<Int> = mutableListOf()
+    private var currentChapterRawBlocks: List<ExtractedBlock> = emptyList()
     private var generationEpoch: Long = 0L
 
     init {
@@ -334,11 +336,16 @@ class AudiobookPlayerController @Inject constructor(
         val next = !_state.value.dualVoiceEnabled
         scope.launch {
             val wasPlaying = _state.value.isPlaying
-            val sentenceIndex = _state.value.currentSentenceIndex
+            val oldSentenceIdx = _state.value.currentSentenceIndex
             _state.update { it.copy(dualVoiceEnabled = next) }
             preferencesRepository.setDualVoiceEnabled(next)
-            if (_state.value.sentences.isNotEmpty()) {
-                prepareAndStartSentence(sentenceIndex, seekPositionMs = 0L, autoPlay = wasPlaying)
+            if (currentChapterRawBlocks.isNotEmpty()) {
+                val rebuilt = buildReaderSentences(currentChapterRawBlocks, splitDialogues = next)
+                val clampedIdx = oldSentenceIdx.coerceIn(0, (rebuilt.size - 1).coerceAtLeast(0))
+                _state.update { it.copy(sentences = rebuilt, currentSentenceIndex = clampedIdx) }
+                if (rebuilt.isNotEmpty()) {
+                    prepareAndStartSentence(clampedIdx, seekPositionMs = 0L, autoPlay = wasPlaying)
+                }
             }
         }
     }
@@ -605,7 +612,8 @@ class AudiobookPlayerController @Inject constructor(
         }
 
         val blocks = blocksResult.getOrThrow()
-        val readerSentences = buildReaderSentences(blocks)
+        currentChapterRawBlocks = blocks
+        val readerSentences = buildReaderSentences(blocks, splitDialogues = _state.value.dualVoiceEnabled)
         val clampedSentenceIndex = initialSentenceIndex.coerceIn(
             0,
             (readerSentences.size - 1).coerceAtLeast(0),
@@ -631,18 +639,48 @@ class AudiobookPlayerController @Inject constructor(
         }
     }
 
-    private fun buildReaderSentences(blocks: List<ExtractedBlock>): List<ReaderSentence> {
+    private fun buildReaderSentences(
+        blocks: List<ExtractedBlock>,
+        splitDialogues: Boolean,
+    ): List<ReaderSentence> {
         if (blocks.isEmpty()) return emptyList()
-        val prosodicBlocks = blocks.map {
-            ProsodicTextBlock(
-                text = it.normalizedText,
-                isHeading = it.isHeading,
-                isDialogue = it.isDialogue,
-            )
+        val prosodicBlocks = mutableListOf<ProsodicTextBlock>()
+        val sourceIndices = mutableListOf<Int>()
+
+        blocks.forEachIndexed { blockIdx, block ->
+            if (!splitDialogues || block.isHeading) {
+                prosodicBlocks += ProsodicTextBlock(
+                    text = block.normalizedText,
+                    isHeading = block.isHeading,
+                    isDialogue = false,
+                )
+                sourceIndices += blockIdx
+            } else {
+                val segments = ItalianTextNormalizer.extractDialogueAwareSegments(block.rawText)
+                if (segments.isEmpty()) {
+                    prosodicBlocks += ProsodicTextBlock(
+                        text = block.normalizedText,
+                        isHeading = false,
+                        isDialogue = false,
+                    )
+                    sourceIndices += blockIdx
+                } else {
+                    for (seg in segments) {
+                        prosodicBlocks += ProsodicTextBlock(
+                            text = seg.text,
+                            isHeading = false,
+                            isDialogue = seg.isDialogue,
+                        )
+                        sourceIndices += blockIdx
+                    }
+                }
+            }
         }
+
         val chunks: List<SpeechChunk> = ProsodicSentenceChunker.chunk(prosodicBlocks)
         return chunks.map { chunk ->
-            val sourceBlock = blocks.getOrNull(chunk.sourceBlockIndex)
+            val rawBlockIdx = sourceIndices.getOrElse(chunk.sourceBlockIndex) { 0 }
+            val sourceBlock = blocks.getOrNull(rawBlockIdx)
             ReaderSentence(
                 index = chunk.index,
                 text = chunk.text,
@@ -707,20 +745,30 @@ class AudiobookPlayerController @Inject constructor(
     ) {
         val currentEpoch = ++generationEpoch
         prefetchJob?.cancel()
+        synthesizer.preemptLowPriorityTasks()
 
         val stateSnapshot = _state.value
         val book = stateSnapshot.book ?: return
         val sentence = stateSnapshot.sentences.getOrNull(sentenceIndex) ?: return
 
+        val controller = ensureMediaController()
+        // Ferma immediatamente la riproduzione precedente per evitare race con STATE_ENDED
+        queueMutex.withLock {
+            queuedSentenceIndices.clear()
+            controller.stop()
+            controller.clearMediaItems()
+        }
+
         _state.update {
             it.copy(
                 currentSentenceIndex = sentenceIndex,
+                currentPositionMs = seekPositionMs.coerceAtLeast(0L),
                 isSynthesizing = true,
+                isPlaying = autoPlay,
                 errorMessage = null,
             )
         }
 
-        val controller = ensureMediaController()
         val kokoroSpeed = kokoroSpeedBucket(stateSnapshot.speechRate)
         val voice = resolveVoiceForSentence(
             sentence = sentence,
@@ -736,13 +784,17 @@ class AudiobookPlayerController @Inject constructor(
                 voice = voice,
                 kokoroSpeed = kokoroSpeed,
                 persistent = false,
+                highPriority = true,
             )
         }.getOrElse { err ->
-            _state.update {
-                it.copy(
-                    isSynthesizing = false,
-                    errorMessage = err.message ?: "Errore durante la sintesi vocale Kokoro",
-                )
+            if (currentEpoch == generationEpoch) {
+                _state.update {
+                    it.copy(
+                        isSynthesizing = false,
+                        isPlaying = false,
+                        errorMessage = err.message ?: "Errore durante la sintesi vocale Kokoro",
+                    )
+                }
             }
             return
         }
@@ -757,9 +809,11 @@ class AudiobookPlayerController @Inject constructor(
         )
 
         queueMutex.withLock {
+            if (currentEpoch != generationEpoch) return
             queuedSentenceIndices = mutableListOf(sentenceIndex)
             controller.setMediaItem(mediaItem, seekPositionMs.coerceAtLeast(0L))
             applyPlaybackSpeed(controller, stateSnapshot.speechRate)
+            controller.playWhenReady = autoPlay
             controller.prepare()
             if (autoPlay) {
                 lastPausedAtEpochMs = null
@@ -841,6 +895,7 @@ class AudiobookPlayerController @Inject constructor(
         voice: ItalianVoice,
         kokoroSpeed: Float,
         persistent: Boolean,
+        highPriority: Boolean = false,
     ): File {
         audioCache.getIfCached(
             bookId = book.id,
@@ -865,6 +920,7 @@ class AudiobookPlayerController @Inject constructor(
             speechRate = kokoroSpeed,
             trailingSilenceMs = sentence.pauseAfterMs,
             outputFile = targetFile,
+            highPriority = highPriority,
         )
         if (!persistent) {
             audioCache.trimToBudget()
@@ -979,6 +1035,11 @@ class AudiobookPlayerController @Inject constructor(
         controller.addListener(
             object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    val current = _state.value
+                    val isBufferingForAutoPlay = !isPlaying &&
+                        (current.isSynthesizing || (controller.playWhenReady && controller.playbackState == Player.STATE_BUFFERING))
+                    if (isBufferingForAutoPlay) return
+
                     _state.update { it.copy(isPlaying = isPlaying) }
                     if (!isPlaying) {
                         scope.launch { persistCurrentProgress() }
@@ -990,7 +1051,7 @@ class AudiobookPlayerController @Inject constructor(
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     val newIndex = mediaItem?.mediaId?.toIntOrNull() ?: return
                     val current = _state.value
-                    if (newIndex != current.currentSentenceIndex) {
+                    if (newIndex != current.currentSentenceIndex && !current.isSynthesizing) {
                         _state.update {
                             it.copy(
                                 currentSentenceIndex = newIndex,
@@ -1008,7 +1069,10 @@ class AudiobookPlayerController @Inject constructor(
                         _state.update {
                             it.copy(currentDurationMs = controller.duration.coerceAtLeast(0L))
                         }
-                    } else if (playbackState == Player.STATE_ENDED) {
+                    } else if (playbackState == Player.STATE_ENDED &&
+                        !_state.value.isSynthesizing &&
+                        queuedSentenceIndices.isNotEmpty()
+                    ) {
                         handleChapterEnded()
                     }
                 }

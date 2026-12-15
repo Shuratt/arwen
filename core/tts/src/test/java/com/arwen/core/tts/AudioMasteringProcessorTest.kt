@@ -11,7 +11,7 @@ class AudioMasteringProcessorTest {
     fun `normalizes quiet speech RMS and caps peaks below clipping`() {
         val sampleRate = 24_000
         val quietSine = FloatArray(sampleRate) { i ->
-            0.07f * sin(2.0 * Math.PI * 300.0 * i / sampleRate).toFloat()
+            0.08f * sin(2.0 * Math.PI * 300.0 * i / sampleRate).toFloat()
         }
         // Inject a loud transient spike
         quietSine[sampleRate / 2] = 0.99f

@@ -252,32 +252,17 @@ class EbookRepository @Inject constructor(
                 if (raw.isEmpty()) continue
 
                 val isHeading = element.role is Content.TextElement.Role.Heading
+                val normalized = ItalianTextNormalizer.normalize(raw)
+                if (normalized.isEmpty()) continue
                 val locatorJson = element.locator.toJSON().toString()
-                if (isHeading) {
-                    val normalized = ItalianTextNormalizer.normalize(raw)
-                    if (normalized.isNotEmpty()) {
-                        blocks += ExtractedBlock(
-                            index = blockIdx++,
-                            rawText = raw,
-                            normalizedText = normalized,
-                            isHeading = true,
-                            isDialogue = false,
-                            locatorJson = locatorJson,
-                        )
-                    }
-                } else {
-                    val segments = ItalianTextNormalizer.extractDialogueAwareSegments(raw)
-                    for (seg in segments) {
-                        blocks += ExtractedBlock(
-                            index = blockIdx++,
-                            rawText = raw,
-                            normalizedText = seg.text,
-                            isHeading = false,
-                            isDialogue = seg.isDialogue,
-                            locatorJson = locatorJson,
-                        )
-                    }
-                }
+                blocks += ExtractedBlock(
+                    index = blockIdx++,
+                    rawText = raw,
+                    normalizedText = normalized,
+                    isHeading = isHeading,
+                    isDialogue = false,
+                    locatorJson = locatorJson,
+                )
             }
         }
 
@@ -352,17 +337,16 @@ class EbookRepository @Inject constructor(
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
             for (para in paragraphs) {
-                val segments = ItalianTextNormalizer.extractDialogueAwareSegments(para, repeatedHeaders)
-                for (seg in segments) {
-                    blocks += ExtractedBlock(
-                        index = blockIdx++,
-                        rawText = para,
-                        normalizedText = seg.text,
-                        isHeading = false,
-                        isDialogue = seg.isDialogue,
-                        locatorJson = pageLocatorJson,
-                    )
-                }
+                val normalized = ItalianTextNormalizer.normalize(para, repeatedHeaders)
+                if (normalized.isEmpty()) continue
+                blocks += ExtractedBlock(
+                    index = blockIdx++,
+                    rawText = para,
+                    normalizedText = normalized,
+                    isHeading = false,
+                    isDialogue = false,
+                    locatorJson = pageLocatorJson,
+                )
             }
         }
 

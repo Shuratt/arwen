@@ -34,7 +34,7 @@ class TtsAudioCache @Inject constructor(
         persistent: Boolean = false,
     ): File {
         val rateBucket = String.format(Locale.ROOT, "%.2f", kokoroSpeed)
-        val name = "${bookId}_c${chapterIndex}_s${sentenceIndex}_${voiceId}_r${rateBucket}.wav"
+        val name = "${bookId}_c${chapterIndex}_s${sentenceIndex}_${voiceId}_r${rateBucket}_v2.wav"
         return if (persistent) {
             File(File(offlineChaptersDir, "${bookId}_c$chapterIndex").apply { mkdirs() }, name)
         } else {

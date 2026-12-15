@@ -4,11 +4,13 @@ import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import java.io.File
-import java.util.concurrent.Executors
+import java.util.concurrent.PriorityBlockingQueue
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -19,25 +21,68 @@ data class SynthesizedChunkResult(
 )
 
 /**
- * Motore vocale offline dedicato esclusivamente a Kokoro Multi-Lang INT8 su Sherpa-ONNX.
- * Opera su un thread pool isolato per mantenere reattiva la UI e serializzare l'accesso al grafo ONNX.
+ * Motore vocale offline dedicato a Kokoro Multi-Lang su Sherpa-ONNX.
+ * Utilizza una coda con priorità e cancellazione immediata tramite `generateWithCallback`
+ * così il Tap-to-Read dell'utente interrompe subito eventuale pre-fetch in corso.
  */
 @Singleton
 class KokoroTtsSynthesizer @Inject constructor(
     private val assetManager: BundledKokoroAssetManager,
 ) {
-    private val ttsExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "arwen-kokoro-tts").apply {
-            priority = Thread.NORM_PRIORITY + 1
+    private data class QueuedTask(
+        val priority: Int, // 0 = Alta (utente), 1 = Bassa (prefetch/offline)
+        val seq: Long,
+        val block: () -> Unit,
+    ) : Comparable<QueuedTask> {
+        override fun compareTo(other: QueuedTask): Int {
+            val p = priority.compareTo(other.priority)
+            return if (p != 0) p else seq.compareTo(other.seq)
         }
     }
-    private val ttsDispatcher: CoroutineDispatcher = ttsExecutor.asCoroutineDispatcher()
+
+    private val queue = PriorityBlockingQueue<QueuedTask>()
+    private val sequenceGen = AtomicLong(0L)
+    private val urgentEpoch = AtomicLong(0L)
 
     @Volatile
     private var offlineTts: OfflineTts? = null
 
-    suspend fun warmup() = withContext(ttsDispatcher) {
-        ensureEngineInitialized()
+    private val workerThread = Thread({
+        while (!Thread.currentThread().isInterrupted) {
+            try {
+                val task = queue.take()
+                task.block()
+            } catch (_: InterruptedException) {
+                break
+            } catch (_: Throwable) {
+                // Evita la morte del thread worker su eccezioni isolate di singolo task
+            }
+        }
+    }, "arwen-kokoro-tts").apply {
+        isDaemon = true
+        priority = Thread.NORM_PRIORITY + 1
+        start()
+    }
+
+    suspend fun warmup() {
+        val deferred = CompletableDeferred<Unit>()
+        queue.offer(
+            QueuedTask(priority = PRIORITY_LOW, seq = sequenceGen.incrementAndGet()) {
+                runCatching { ensureEngineInitialized() }
+                    .fold(
+                        onSuccess = { deferred.complete(Unit) },
+                        onFailure = { deferred.completeExceptionally(it) },
+                    )
+            },
+        )
+        deferred.await()
+    }
+
+    /**
+     * Segnala l'annullamento di qualsiasi pre-fetch in esecuzione su C++ Sherpa-ONNX.
+     */
+    fun preemptLowPriorityTasks() {
+        urgentEpoch.incrementAndGet()
     }
 
     suspend fun synthesizeToWav(
@@ -46,30 +91,73 @@ class KokoroTtsSynthesizer @Inject constructor(
         speechRate: Float,
         trailingSilenceMs: Long,
         outputFile: File,
-    ): SynthesizedChunkResult = withContext(ttsDispatcher) {
-        val engine = ensureEngineInitialized()
-        val clampedSpeed = speechRate.coerceIn(0.75f, 2.0f)
-        val audio = engine.generate(
-            text = text,
-            sid = voice.speakerId,
-            speed = clampedSpeed,
-        )
+        highPriority: Boolean = false,
+    ): SynthesizedChunkResult {
+        val coroutineCtx = currentCoroutineContext()
+        val capturedUrgentEpoch = urgentEpoch.get()
+        val deferred = CompletableDeferred<SynthesizedChunkResult>()
 
-        val sampleRate = audio.sampleRate.takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE_HZ
-        WavEncoder.writePcm16Wav(
-            samples = audio.samples,
-            sampleRate = sampleRate,
-            trailingSilenceMs = trailingSilenceMs,
-            outputFile = outputFile,
-        )
+        val task = QueuedTask(
+            priority = if (highPriority) PRIORITY_HIGH else PRIORITY_LOW,
+            seq = sequenceGen.incrementAndGet(),
+        ) {
+            if (!coroutineCtx.isActive || (!highPriority && urgentEpoch.get() != capturedUrgentEpoch)) {
+                deferred.cancel(CancellationException("Sintesi interrotta da richiesta prioritaria"))
+                return@QueuedTask
+            }
 
-        val totalSamples = audio.samples.size + ((sampleRate * trailingSilenceMs) / 1000L)
-        val durationMs = ((totalSamples * 1000L) / sampleRate).coerceAtLeast(1L)
-        SynthesizedChunkResult(
-            wavFile = outputFile,
-            sampleRate = sampleRate,
-            durationMs = durationMs,
-        )
+            runCatching {
+                val engine = ensureEngineInitialized()
+                // Cadenza narrativa leggermente misurata (0.94x base) per prosodia più espressiva e drammatica
+                val effectiveSpeed = (speechRate.coerceIn(0.75f, 2.0f) * NATURAL_CADENCE_FACTOR)
+                    .coerceIn(0.70f, 2.0f)
+
+                var aborted = false
+                val audio = engine.generateWithCallback(
+                    text = text,
+                    sid = voice.speakerId,
+                    speed = effectiveSpeed,
+                ) { _ ->
+                    val shouldAbort = !coroutineCtx.isActive ||
+                        (!highPriority && urgentEpoch.get() != capturedUrgentEpoch)
+                    if (shouldAbort) {
+                        aborted = true
+                        0 // Interrompe subito la sintesi C++
+                    } else {
+                        1
+                    }
+                }
+
+                if (aborted || (!highPriority && urgentEpoch.get() != capturedUrgentEpoch)) {
+                    throw CancellationException("Sintesi prefetch annullata")
+                }
+
+                val sampleRate = audio.sampleRate.takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE_HZ
+                WavEncoder.writePcm16Wav(
+                    samples = audio.samples,
+                    sampleRate = sampleRate,
+                    trailingSilenceMs = trailingSilenceMs,
+                    outputFile = outputFile,
+                )
+
+                val totalSamples = audio.samples.size + ((sampleRate * trailingSilenceMs) / 1000L)
+                val durationMs = ((totalSamples * 1000L) / sampleRate).coerceAtLeast(1L)
+                SynthesizedChunkResult(
+                    wavFile = outputFile,
+                    sampleRate = sampleRate,
+                    durationMs = durationMs,
+                )
+            }.fold(
+                onSuccess = { deferred.complete(it) },
+                onFailure = { deferred.completeExceptionally(it) },
+            )
+        }
+
+        if (highPriority) {
+            urgentEpoch.incrementAndGet()
+        }
+        queue.offer(task)
+        return deferred.await()
     }
 
     private fun ensureEngineInitialized(): OfflineTts {
@@ -98,7 +186,7 @@ class KokoroTtsSynthesizer @Inject constructor(
         val ttsConfig = OfflineTtsConfig(
             model = modelConfig,
             maxNumSentences = 1,
-            silenceScale = 0.25f,
+            silenceScale = 0.35f,
         )
 
         return OfflineTts(assetManager = null, config = ttsConfig).also {
@@ -107,13 +195,18 @@ class KokoroTtsSynthesizer @Inject constructor(
     }
 
     fun release() {
-        ttsExecutor.execute {
-            offlineTts?.free()
-            offlineTts = null
-        }
+        queue.offer(
+            QueuedTask(priority = PRIORITY_HIGH, seq = sequenceGen.incrementAndGet()) {
+                offlineTts?.free()
+                offlineTts = null
+            },
+        )
     }
 
     companion object {
         const val DEFAULT_SAMPLE_RATE_HZ = 24_000
+        private const val NATURAL_CADENCE_FACTOR = 0.94f
+        private const val PRIORITY_HIGH = 0
+        private const val PRIORITY_LOW = 1
     }
 }
