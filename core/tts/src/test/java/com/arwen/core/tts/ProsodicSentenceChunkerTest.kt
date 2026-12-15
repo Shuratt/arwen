@@ -42,4 +42,20 @@ class ProsodicSentenceChunkerTest {
         assertThat(chunks.first().pauseAfterMs).isEqualTo(ProsodicSentenceChunker.PAUSE_SENTENCE_MS)
         assertThat(chunks.last().pauseAfterMs).isEqualTo(ProsodicSentenceChunker.PAUSE_PARAGRAPH_MS)
     }
+
+    @Test
+    fun `assigns longer dynamic pauses for questions and ellipsis`() {
+        val longQuestion = "Ma davvero pensi che riusciremo a raggiungere il rifugio alpino lassù in vetta prima che scenda la notte fonda e gelida sulle nostre cime innevate, solitarie e silenziose del nord?"
+        val secondSentence = "Forse dovremmo affrettare il passo senza perderci d'animo lungo tutto questo sentiero ripido, stretto, pietroso e tortuoso prima che arrivi la nebbia fitta dal fondovalle..."
+        val thirdSentence = "Andiamo subito avanti senza esitare un solo istante prima che faccia buio pesto e il vento gelido spazzi via per sempre le ultime tracce lungo la cresta."
+
+        val chunks = ProsodicSentenceChunker.chunk(
+            listOf(ProsodicTextBlock(text = "$longQuestion $secondSentence $thirdSentence", isHeading = false)),
+        )
+
+        assertThat(chunks).hasSize(3)
+        assertThat(chunks[0].pauseAfterMs).isEqualTo(ProsodicSentenceChunker.PAUSE_EXCLAMATION_QUESTION_MS)
+        assertThat(chunks[1].pauseAfterMs).isEqualTo(ProsodicSentenceChunker.PAUSE_ELLIPSIS_MS)
+        assertThat(chunks[2].pauseAfterMs).isEqualTo(ProsodicSentenceChunker.PAUSE_PARAGRAPH_MS)
+    }
 }

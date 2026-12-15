@@ -29,7 +29,12 @@ import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Bookmarks
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DirectionsCar
+import androidx.compose.material.icons.rounded.DownloadForOffline
+import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.Forward30
+import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
@@ -37,13 +42,17 @@ import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.TheaterComedy
 import androidx.compose.material.icons.rounded.VerticalAlignCenter
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,17 +78,62 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.arwen.core.database.preferences.ReaderTheme
 import com.arwen.core.player.ReaderSentence
 import com.arwen.core.player.SleepTimerOption
 import com.arwen.core.tts.ItalianVoice
 import kotlinx.coroutines.launch
 import java.util.Locale
+
+private data class ReaderPalette(
+    val background: Color,
+    val text: Color,
+    val activeBg: Color,
+    val activeText: Color,
+    val accentBar: Color,
+)
+
+@Composable
+private fun rememberReaderPalette(theme: ReaderTheme): ReaderPalette = when (theme) {
+    ReaderTheme.SYSTEM -> ReaderPalette(
+        background = MaterialTheme.colorScheme.background,
+        text = MaterialTheme.colorScheme.onBackground,
+        activeBg = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+        activeText = MaterialTheme.colorScheme.onSecondaryContainer,
+        accentBar = MaterialTheme.colorScheme.secondary,
+    )
+    ReaderTheme.PAPER -> ReaderPalette(
+        background = Color(0xFFFAF6EE),
+        text = Color(0xFF1F1B16),
+        activeBg = Color(0xFFFFE5CA),
+        activeText = Color(0xFF3B1E00),
+        accentBar = Color(0xFFB86B21),
+    )
+    ReaderTheme.SEPIA -> ReaderPalette(
+        background = Color(0xFFF1E4CC),
+        text = Color(0xFF3E2D1C),
+        activeBg = Color(0xFFE0C8A0),
+        activeText = Color(0xFF2B1C0E),
+        accentBar = Color(0xFF8C5319),
+    )
+    ReaderTheme.OLED_DARK -> ReaderPalette(
+        background = Color(0xFF000000),
+        text = Color(0xFFE4DFD5),
+        activeBg = Color(0xFF261E14),
+        activeText = Color(0xFFF6C78A),
+        accentBar = Color(0xFFF2B576),
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -96,14 +150,17 @@ fun AudiobookPlayerScreen(
 
     var showChaptersSheet by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
+    var showAppearanceSheet by remember { mutableStateOf(false) }
     var showBookmarkDialog by remember { mutableStateOf(false) }
+    var carModeEnabled by remember { mutableStateOf(false) }
     var showVoiceMenu by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
     var showSleepMenu by remember { mutableStateOf(false) }
 
-    // Scorrimento automatico sincronizzato alla frase attiva
+    val palette = rememberReaderPalette(state.readerTheme)
+
     LaunchedEffect(state.currentSentenceIndex, state.autoScrollEnabled, state.sentences.size) {
-        if (state.autoScrollEnabled && state.currentSentenceIndex in state.sentences.indices) {
+        if (state.autoScrollEnabled && !carModeEnabled && state.currentSentenceIndex in state.sentences.indices) {
             listState.animateScrollToItem(
                 index = state.currentSentenceIndex,
                 scrollOffset = -120,
@@ -116,7 +173,35 @@ fun AudiobookPlayerScreen(
         snackbarHostState.showSnackbar(err)
     }
 
+    LaunchedEffect(state.actionMessage) {
+        val msg = state.actionMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.dismissActionMessage()
+    }
+
+    if (carModeEnabled) {
+        CarModeScreen(
+            bookTitle = state.book?.title ?: "",
+            chapterTitle = state.currentChapter?.title ?: "",
+            remainingFormatted = formatRemainingDuration(state.estimatedChapterRemainingMs),
+            isPlaying = state.isPlaying,
+            isSynthesizing = state.isSynthesizing,
+            canGoNextChapter = state.currentChapterIndex < state.flatChapters.lastIndex,
+            onTogglePlayPause = viewModel::togglePlayPause,
+            onSeekBack15 = viewModel::seekBackward15s,
+            onSeekForward30 = viewModel::seekForward30s,
+            onNextChapter = viewModel::nextChapter,
+            onAddBookmark = {
+                viewModel.addBookmark("Modalità Guida")
+                coroutineScope.launch { snackbarHostState.showSnackbar("Segnalibro salvato") }
+            },
+            onExitCarMode = { carModeEnabled = false },
+        )
+        return
+    }
+
     Scaffold(
+        containerColor = palette.background,
         topBar = {
             TopAppBar(
                 navigationIcon = {
@@ -124,6 +209,7 @@ fun AudiobookPlayerScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "Torna alla libreria",
+                            tint = palette.text,
                         )
                     }
                 },
@@ -133,45 +219,58 @@ fun AudiobookPlayerScreen(
                             text = state.book?.title ?: "Caricamento...",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
+                            color = palette.text,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = state.currentChapter?.title ?: "",
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = palette.text.copy(alpha = 0.7f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 },
                 actions = {
+                    IconButton(onClick = { carModeEnabled = true }) {
+                        Icon(
+                            imageVector = Icons.Rounded.DirectionsCar,
+                            contentDescription = "Modalità Guida",
+                            tint = palette.text,
+                        )
+                    }
+                    IconButton(onClick = { showAppearanceSheet = true }) {
+                        Icon(
+                            imageVector = Icons.Rounded.FormatSize,
+                            contentDescription = "Aspetto testo",
+                            tint = palette.text,
+                        )
+                    }
                     IconButton(onClick = viewModel::toggleAutoScroll) {
                         Icon(
                             imageVector = Icons.Rounded.VerticalAlignCenter,
                             contentDescription = "Auto-scorrimento",
-                            tint = if (state.autoScrollEnabled) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
+                            tint = if (state.autoScrollEnabled) palette.accentBar else palette.text.copy(alpha = 0.5f),
                         )
                     }
                     IconButton(onClick = { showBookmarksSheet = true }) {
                         Icon(
                             imageVector = Icons.Rounded.Bookmarks,
                             contentDescription = "Segnalibri",
+                            tint = palette.text,
                         )
                     }
                     IconButton(onClick = { showChaptersSheet = true }) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.FormatListBulleted,
                             contentDescription = "Indice capitoli",
+                            tint = palette.text,
                         )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = palette.background,
                 ),
             )
         },
@@ -182,25 +281,38 @@ fun AudiobookPlayerScreen(
                 isSynthesizing = state.isSynthesizing,
                 chapterProgress = state.chapterProgressFraction,
                 sentenceLabel = if (state.sentences.isNotEmpty()) {
-                    "Frase ${state.currentSentenceIndex + 1} di ${state.sentences.size}"
+                    "Frase ${state.currentSentenceIndex + 1}/${state.sentences.size}"
                 } else {
                     ""
                 },
+                remainingLabel = formatRemainingDuration(state.estimatedChapterRemainingMs),
                 totalPercent = (state.totalProgression * 100.0).toInt().coerceIn(0, 100),
                 canGoPrevChapter = state.currentChapterIndex > 0,
                 canGoNextChapter = state.currentChapterIndex < state.flatChapters.lastIndex,
                 activeVoice = state.activeVoice,
+                dualVoiceEnabled = state.dualVoiceEnabled,
                 speechRate = state.speechRate,
                 sleepTimerOption = state.sleepTimerOption,
                 sleepTimerRemainingMs = state.sleepTimerRemainingMs,
+                pregenerationProgress = state.pregenerationProgress,
+                isExportingChapter = state.isExportingChapter,
                 onTogglePlayPause = viewModel::togglePlayPause,
                 onSeekBack15 = viewModel::seekBackward15s,
                 onSeekForward30 = viewModel::seekForward30s,
                 onPrevChapter = viewModel::previousChapter,
                 onNextChapter = viewModel::nextChapter,
                 onOpenVoiceMenu = { showVoiceMenu = true },
+                onToggleDualVoice = viewModel::toggleDualVoice,
                 onOpenSpeedMenu = { showSpeedMenu = true },
                 onOpenSleepMenu = { showSleepMenu = true },
+                onTogglePregenerate = {
+                    if (state.pregenerationProgress != null) {
+                        viewModel.cancelPregeneration()
+                    } else {
+                        viewModel.pregenerateCurrentChapter()
+                    }
+                },
+                onExportM4a = viewModel::exportCurrentChapterToM4a,
                 onAddBookmark = { showBookmarkDialog = true },
                 voiceMenu = {
                     DropdownMenu(
@@ -256,17 +368,16 @@ fun AudiobookPlayerScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .background(palette.background)
                 .padding(innerPadding),
         ) {
             if (state.isLoadingBook) {
-                CircularProgressIndicator(
-                    modifier = Modifier.align(Alignment.Center),
-                )
+                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
             } else if (state.sentences.isEmpty()) {
                 Text(
                     text = "Nessun contenuto testuale rilevato in questa sezione.",
                     style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = palette.text.copy(alpha = 0.7f),
                     modifier = Modifier
                         .align(Alignment.Center)
                         .padding(24.dp),
@@ -285,6 +396,11 @@ fun AudiobookPlayerScreen(
                         SynchronizedSentenceItem(
                             sentence = sentence,
                             isActive = sentence.index == state.currentSentenceIndex,
+                            dualVoiceEnabled = state.dualVoiceEnabled,
+                            palette = palette,
+                            fontSizeSp = state.readerFontSizeSp,
+                            lineHeightMultiplier = state.readerLineHeightMultiplier,
+                            useSerifFont = state.readerUseSerifFont,
                             onTapToRead = { viewModel.playSentence(sentence.index) },
                         )
                     }
@@ -311,14 +427,26 @@ fun AudiobookPlayerScreen(
         )
     }
 
+    if (showAppearanceSheet) {
+        ReaderAppearanceBottomSheet(
+            currentTheme = state.readerTheme,
+            fontSizeSp = state.readerFontSizeSp,
+            lineHeightMultiplier = state.readerLineHeightMultiplier,
+            useSerifFont = state.readerUseSerifFont,
+            onSelectTheme = viewModel::setReaderTheme,
+            onChangeFontSize = viewModel::setReaderFontSizeSp,
+            onChangeLineHeight = viewModel::setReaderLineHeightMultiplier,
+            onToggleSerif = viewModel::toggleReaderSerifFont,
+            onDismiss = { showAppearanceSheet = false },
+        )
+    }
+
     if (showBookmarkDialog) {
         AddBookmarkDialog(
             onConfirm = { note ->
                 viewModel.addBookmark(note)
                 showBookmarkDialog = false
-                coroutineScope.launch {
-                    snackbarHostState.showSnackbar("Segnalibro salvato")
-                }
+                coroutineScope.launch { snackbarHostState.showSnackbar("Segnalibro salvato") }
             },
             onDismiss = { showBookmarkDialog = false },
         )
@@ -329,16 +457,18 @@ fun AudiobookPlayerScreen(
 private fun SynchronizedSentenceItem(
     sentence: ReaderSentence,
     isActive: Boolean,
+    dualVoiceEnabled: Boolean,
+    palette: ReaderPalette,
+    fontSizeSp: Float,
+    lineHeightMultiplier: Float,
+    useSerifFont: Boolean,
     onTapToRead: () -> Unit,
 ) {
     val containerColor by animateColorAsState(
-        targetValue = if (isActive) {
-            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
-        } else {
-            MaterialTheme.colorScheme.background
-        },
+        targetValue = if (isActive) palette.activeBg else palette.background,
         label = "sentenceHighlight",
     )
+    val fontFamily = if (useSerifFont) FontFamily.Serif else FontFamily.SansSerif
 
     Row(
         modifier = Modifier
@@ -354,7 +484,7 @@ private fun SynchronizedSentenceItem(
                     .width(4.dp)
                     .height(22.dp)
                     .clip(RoundedCornerShape(2.dp))
-                    .background(MaterialTheme.colorScheme.secondary),
+                    .background(palette.accentBar),
             )
             Spacer(modifier = Modifier.width(10.dp))
         }
@@ -363,21 +493,209 @@ private fun SynchronizedSentenceItem(
             text = sentence.displayText,
             style = if (sentence.isHeading) {
                 MaterialTheme.typography.titleLarge.copy(
+                    fontFamily = fontFamily,
                     fontWeight = FontWeight.Bold,
-                    lineHeight = 30.sp,
+                    fontSize = (fontSizeSp + 4f).sp,
+                    lineHeight = ((fontSizeSp + 4f) * lineHeightMultiplier).sp,
                 )
             } else {
                 MaterialTheme.typography.bodyLarge.copy(
-                    fontSize = 18.sp,
-                    lineHeight = 28.sp,
+                    fontFamily = fontFamily,
+                    fontSize = fontSizeSp.sp,
+                    lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
+                    fontStyle = if (dualVoiceEnabled && sentence.isDialogue) FontStyle.Italic else FontStyle.Normal,
                 )
             },
-            color = if (isActive) {
-                MaterialTheme.colorScheme.onSecondaryContainer
-            } else {
-                MaterialTheme.colorScheme.onBackground
-            },
+            color = if (isActive) palette.activeText else palette.text,
         )
+    }
+}
+
+@Composable
+private fun CarModeScreen(
+    bookTitle: String,
+    chapterTitle: String,
+    remainingFormatted: String,
+    isPlaying: Boolean,
+    isSynthesizing: Boolean,
+    canGoNextChapter: Boolean,
+    onTogglePlayPause: () -> Unit,
+    onSeekBack15: () -> Unit,
+    onSeekForward30: () -> Unit,
+    onNextChapter: () -> Unit,
+    onAddBookmark: () -> Unit,
+    onExitCarMode: () -> Unit,
+) {
+    Surface(
+        color = Color(0xFF0A0D12),
+        contentColor = Color(0xFFF5F2EA),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DirectionsCar,
+                        contentDescription = null,
+                        tint = Color(0xFFF2B576),
+                    )
+                    Text(
+                        text = "Modalità Guida",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFF2B576),
+                    )
+                }
+                IconButton(onClick = onExitCarMode) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Esci da Modalità Guida",
+                        tint = Color.White,
+                    )
+                }
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = bookTitle,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = chapterTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color(0xFFB8C0CC),
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (remainingFormatted.isNotEmpty()) {
+                    Text(
+                        text = remainingFormatted,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color(0xFFF2B576),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilledTonalButton(
+                    onClick = onSeekBack15,
+                    modifier = Modifier.size(92.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = Color(0xFF1F2633),
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(Icons.Rounded.Replay10, contentDescription = "-15s", modifier = Modifier.size(34.dp))
+                        Text("-15s", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                FilledIconButton(
+                    onClick = onTogglePlayPause,
+                    modifier = Modifier.size(120.dp),
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = Color(0xFFF2B576),
+                        contentColor = Color(0xFF14181F),
+                    ),
+                ) {
+                    if (isSynthesizing && !isPlaying) {
+                        CircularProgressIndicator(
+                            color = Color(0xFF14181F),
+                            modifier = Modifier.size(44.dp),
+                            strokeWidth = 4.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "Pausa" else "Riproduci",
+                            modifier = Modifier.size(64.dp),
+                        )
+                    }
+                }
+
+                FilledTonalButton(
+                    onClick = onSeekForward30,
+                    modifier = Modifier.size(92.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = Color(0xFF1F2633),
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(Icons.Rounded.Forward30, contentDescription = "+30s", modifier = Modifier.size(34.dp))
+                        Text("+30s", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Button(
+                    onClick = onAddBookmark,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(58.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF1F2633),
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.BookmarkAdd, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Segnalibro", fontWeight = FontWeight.SemiBold)
+                }
+
+                Button(
+                    onClick = onNextChapter,
+                    enabled = canGoNextChapter,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(58.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF1F2633),
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.SkipNext, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Cap. succ.", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
     }
 }
 
@@ -387,21 +705,28 @@ private fun PlayerControlDock(
     isSynthesizing: Boolean,
     chapterProgress: Float,
     sentenceLabel: String,
+    remainingLabel: String,
     totalPercent: Int,
     canGoPrevChapter: Boolean,
     canGoNextChapter: Boolean,
     activeVoice: ItalianVoice,
+    dualVoiceEnabled: Boolean,
     speechRate: Float,
     sleepTimerOption: SleepTimerOption,
     sleepTimerRemainingMs: Long?,
+    pregenerationProgress: Float?,
+    isExportingChapter: Boolean,
     onTogglePlayPause: () -> Unit,
     onSeekBack15: () -> Unit,
     onSeekForward30: () -> Unit,
     onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit,
     onOpenVoiceMenu: () -> Unit,
+    onToggleDualVoice: () -> Unit,
     onOpenSpeedMenu: () -> Unit,
     onOpenSleepMenu: () -> Unit,
+    onTogglePregenerate: () -> Unit,
+    onExportM4a: () -> Unit,
     onAddBookmark: () -> Unit,
     voiceMenu: @Composable () -> Unit,
     speedMenu: @Composable () -> Unit,
@@ -425,7 +750,7 @@ private fun PlayerControlDock(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = sentenceLabel,
+                    text = if (remainingLabel.isNotEmpty()) "$sentenceLabel • $remainingLabel" else sentenceLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -521,6 +846,19 @@ private fun PlayerControlDock(
                     voiceMenu()
                 }
 
+                FilterChip(
+                    selected = dualVoiceEnabled,
+                    onClick = onToggleDualVoice,
+                    label = { Text("Doppia voce") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.TheaterComedy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+
                 Box {
                     FilterChip(
                         selected = speechRate != 1.0f,
@@ -560,6 +898,41 @@ private fun PlayerControlDock(
                 }
 
                 FilterChip(
+                    selected = pregenerationProgress != null,
+                    onClick = onTogglePregenerate,
+                    label = {
+                        Text(
+                            if (pregenerationProgress != null) {
+                                "Offline ${(pregenerationProgress * 100).toInt()}%"
+                            } else {
+                                "Prepara offline"
+                            },
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.DownloadForOffline,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+
+                FilterChip(
+                    selected = isExportingChapter,
+                    onClick = onExportM4a,
+                    enabled = !isExportingChapter,
+                    label = { Text(if (isExportingChapter) "Esporto..." else "Esporta .m4a") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.IosShare,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+
+                FilterChip(
                     selected = false,
                     onClick = onAddBookmark,
                     label = { Text("Segnalibro") },
@@ -573,6 +946,18 @@ private fun PlayerControlDock(
                 )
             }
         }
+    }
+}
+
+private fun formatRemainingDuration(remainingMs: Long): String {
+    if (remainingMs <= 0L) return ""
+    val totalMin = ((remainingMs + 59_999L) / 60_000L).toInt()
+    return if (totalMin >= 60) {
+        val h = totalMin / 60
+        val m = totalMin % 60
+        "~${h}h ${m}m rimanenti"
+    } else {
+        "~$totalMin min rimanenti"
     }
 }
 

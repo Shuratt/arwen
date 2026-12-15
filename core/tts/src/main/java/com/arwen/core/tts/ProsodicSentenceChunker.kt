@@ -3,6 +3,7 @@ package com.arwen.core.tts
 data class ProsodicTextBlock(
     val text: String,
     val isHeading: Boolean = false,
+    val isDialogue: Boolean = false,
 )
 
 data class SpeechChunk(
@@ -10,13 +11,14 @@ data class SpeechChunk(
     val text: String,
     val pauseAfterMs: Long,
     val isHeading: Boolean,
+    val isDialogue: Boolean,
     val sourceBlockIndex: Int,
 )
 
 /**
  * Segmenta il testo normalizzato esclusivamente sui confini naturali di frase
  * (target 120–320 caratteri), senza mai spezzare sintagmi o parole a metà,
- * assegnando pause respiratorie prosodiche naturali.
+ * assegnando pause respiratorie dinamiche in base a punteggiatura e dialoghi.
  */
 object ProsodicSentenceChunker {
 
@@ -24,7 +26,11 @@ object ProsodicSentenceChunker {
     const val MAX_CHUNK_CHARS = 320
     const val HARD_SENTENCE_SPLIT_CHARS = 420
 
+    const val PAUSE_CLAUSE_MS = 220L
     const val PAUSE_SENTENCE_MS = 350L
+    const val PAUSE_EXCLAMATION_QUESTION_MS = 480L
+    const val PAUSE_DIALOGUE_TURN_MS = 500L
+    const val PAUSE_ELLIPSIS_MS = 650L
     const val PAUSE_PARAGRAPH_MS = 700L
     const val PAUSE_CHAPTER_TITLE_MS = 1200L
 
@@ -45,6 +51,7 @@ object ProsodicSentenceChunker {
                     text = ensureTerminalPunctuation(trimmedBlock),
                     pauseAfterMs = PAUSE_CHAPTER_TITLE_MS,
                     isHeading = true,
+                    isDialogue = false,
                     sourceBlockIndex = blockIdx,
                 )
                 return@forEachIndexed
@@ -59,11 +66,17 @@ object ProsodicSentenceChunker {
                 val grouped = groupSentencesIntoProsodicChunks(sentences)
                 grouped.forEachIndexed { chunkIdxInParagraph, chunkText ->
                     val isEndOfParagraph = chunkIdxInParagraph == grouped.lastIndex
+                    val pauseMs = computeDynamicPause(
+                        chunkText = chunkText,
+                        isEndOfParagraph = isEndOfParagraph,
+                        isDialogue = block.isDialogue,
+                    )
                     result += SpeechChunk(
                         index = globalIndex++,
                         text = chunkText,
-                        pauseAfterMs = if (isEndOfParagraph) PAUSE_PARAGRAPH_MS else PAUSE_SENTENCE_MS,
+                        pauseAfterMs = pauseMs,
                         isHeading = false,
+                        isDialogue = block.isDialogue,
                         sourceBlockIndex = blockIdx,
                     )
                 }
@@ -71,6 +84,28 @@ object ProsodicSentenceChunker {
         }
 
         return result
+    }
+
+    private fun computeDynamicPause(
+        chunkText: String,
+        isEndOfParagraph: Boolean,
+        isDialogue: Boolean,
+    ): Long {
+        val trimmed = chunkText.trimEnd()
+        if (trimmed.endsWith("...") || trimmed.endsWith("…")) {
+            return if (isEndOfParagraph) maxOf(PAUSE_PARAGRAPH_MS, PAUSE_ELLIPSIS_MS) else PAUSE_ELLIPSIS_MS
+        }
+        if (isEndOfParagraph) {
+            return PAUSE_PARAGRAPH_MS
+        }
+        if (isDialogue) {
+            return PAUSE_DIALOGUE_TURN_MS
+        }
+        return when (trimmed.lastOrNull()) {
+            '?', '!' -> PAUSE_EXCLAMATION_QUESTION_MS
+            ',', ';', ':' -> PAUSE_CLAUSE_MS
+            else -> PAUSE_SENTENCE_MS
+        }
     }
 
     private fun splitIntoNaturalSentences(paragraph: String): List<String> {
@@ -83,7 +118,6 @@ object ProsodicSentenceChunker {
             if (sentence.length <= HARD_SENTENCE_SPLIT_CHARS) {
                 finalSentences += sentence
             } else {
-                // Solo per periodi letterari lunghissimi (>420 char): spezza su confini di proposizione (; : ,)
                 finalSentences += splitLongSentenceAtClauseBoundary(sentence)
             }
         }

@@ -6,7 +6,7 @@
 
 ## 1. Presentazione e Punti di Forza
 
-- **100% Offline & Self-Contained:** L'intero motore di sintesi neurale (`sherpa-onnx` `arm64-v8a`) e il modello vocale **Kokoro Multi-Lang INT8** (`model.int8.onnx`, `voices.bin`, `tokens.txt`, `espeak-ng-data/`) sono già incorporati dentro l'APK. Non è previsto alcun download al primo avvio.
+- **100% Offline & Self-Contained:** L'intero motore di sintesi neurale (`sherpa-onnx` `arm64-v8a`) e il modello vocale **Kokoro Multi-Lang FP32** (`model.onnx`, `voices.bin`, `tokens.txt`, `espeak-ng-data/`) sono già incorporati dentro l'APK. Non è previsto alcun download al primo avvio.
 - **Privacy Assoluta & Zero-Network:** Il permesso `android.permission.INTERNET` è tassativamente vietato e rimosso a livello di manifest fuso (`tools:node="remove"`). Nessun dato, testo o telemetria lascia mai il dispositivo.
 - **Zero Costi & Nessun Abbonamento:** Nessuna API cloud a pagamento, nessun limite di caratteri o minuti.
 - **Esclusivamente Massima Qualità Vocale:** Arwen utilizza solo la sintesi neurale locale con le voci italiane native **`Sara`** (`if_sara`) e **`Nicola`** (`im_nicola`) a 24 kHz, senza profili eco ridotti né fallback sul `TextToSpeech` robotico di Android.
@@ -40,7 +40,7 @@
 +-------------------------------+  +------------------------------------+
 ```
 
-> **Nota tecnica sul modello Kokoro:** Negli asset ufficiali `k2-fsa/sherpa-onnx`, il pacchetto `kokoro-int8-multi-lang-v1_1` include esclusivamente voci cinesi e inglesi (`zf_*`, `zm_*`, `af_*`, `bf_*`), mentre il pacchetto `kokoro-int8-multi-lang-v1_0` contiene le voci italiane native `if_sara` (`sid = 35`) e `im_nicola` (`sid = 36`) utilizzate da Arwen.
+> **Nota tecnica sul modello Kokoro:** Arwen integra il modello **FP32 a precisione piena** `kokoro-multi-lang-v1_0` (`model.onnx`, 310 MB) per offrire la massima pulizia timbrica senza artefatti di quantizzazione sulle sibilanti, insieme alle voci italiane native `if_sara` (`sid = 35`) e `im_nicola` (`sid = 36`). Negli asset ufficiali `k2-fsa/sherpa-onnx`, la serie `v1_1` include esclusivamente voci cinesi e inglesi.
 
 ---
 

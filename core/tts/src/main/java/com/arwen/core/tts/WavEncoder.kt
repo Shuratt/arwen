@@ -9,8 +9,8 @@ import kotlin.math.roundToInt
 
 /**
  * Converte campioni PCM float [-1.0, 1.0] in file WAV RIFF 16-bit mono,
- * appendendo una pausa di silenzio prosodico (`trailingSilenceMs`) e un micro fade-out
- * finale sui campioni vocali per evitare click tra frasi consecutive.
+ * applicando la pipeline di mastering audio e appendendo una pausa prosodica
+ * naturale con comfort noise attenuato.
  */
 object WavEncoder {
 
@@ -22,13 +22,11 @@ object WavEncoder {
     ) {
         outputFile.parentFile?.mkdirs()
 
+        val mastered = AudioMasteringProcessor.process(samples, sampleRate)
         val silenceSamples = ((sampleRate * trailingSilenceMs) / 1000L).toInt().coerceAtLeast(0)
-        val totalSamples = samples.size + silenceSamples
+        val totalSamples = mastered.size + silenceSamples
         val dataByteSize = totalSamples * 2 // 16-bit mono
         val riffChunkSize = 36 + dataByteSize
-
-        // Micro fade-out sugli ultimi 5 ms di voce per evitare discontinuità
-        val fadeSamples = minOf((sampleRate * 5) / 1000, samples.size)
 
         BufferedOutputStream(FileOutputStream(outputFile), 16 * 1024).use { out ->
             val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
@@ -48,14 +46,11 @@ object WavEncoder {
             out.write(header.array())
 
             val pcmBuffer = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
-            val fadeStartIndex = samples.size - fadeSamples
-            for (i in samples.indices) {
-                var sample = samples[i].coerceIn(-1f, 1f)
-                if (fadeSamples > 0 && i >= fadeStartIndex) {
-                    val remaining = (samples.size - 1 - i).toFloat() / fadeSamples.toFloat()
-                    sample *= remaining.coerceIn(0f, 1f)
-                }
-                val int16 = (sample * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+            for (sample in mastered) {
+                val int16 = (sample.coerceIn(-1f, 1f) * 32767f)
+                    .roundToInt()
+                    .coerceIn(-32768, 32767)
+                    .toShort()
                 pcmBuffer.putShort(int16)
                 if (!pcmBuffer.hasRemaining()) {
                     out.write(pcmBuffer.array(), 0, pcmBuffer.position())
@@ -63,19 +58,22 @@ object WavEncoder {
                 }
             }
 
+            if (silenceSamples > 0) {
+                var rngState = 0x5EED1234L
+                for (i in 0 until silenceSamples) {
+                    val (nextState, noiseSample) = AudioMasteringProcessor.nextComfortNoiseSample(rngState)
+                    rngState = nextState
+                    pcmBuffer.putShort(noiseSample)
+                    if (!pcmBuffer.hasRemaining()) {
+                        out.write(pcmBuffer.array(), 0, pcmBuffer.position())
+                        pcmBuffer.clear()
+                    }
+                }
+            }
+
             if (pcmBuffer.position() > 0) {
                 out.write(pcmBuffer.array(), 0, pcmBuffer.position())
                 pcmBuffer.clear()
-            }
-
-            if (silenceSamples > 0) {
-                val zeroChunk = ByteArray(4096)
-                var remainingZeroBytes = silenceSamples * 2
-                while (remainingZeroBytes > 0) {
-                    val toWrite = minOf(remainingZeroBytes, zeroChunk.size)
-                    out.write(zeroChunk, 0, toWrite)
-                    remainingZeroBytes -= toWrite
-                }
             }
         }
     }

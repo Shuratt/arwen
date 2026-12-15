@@ -12,7 +12,7 @@ ANDROID_ARCHIVE="sherpa-onnx-${SHERPA_VERSION}-android.tar.bz2"
 ANDROID_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_VERSION}/${ANDROID_ARCHIVE}"
 TTS_KT_URL="https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/${SHERPA_VERSION}/sherpa-onnx/kotlin-api/Tts.kt"
 
-KOKORO_MODEL_NAME="kokoro-int8-multi-lang-v1_0"
+KOKORO_MODEL_NAME="kokoro-multi-lang-v1_0"
 KOKORO_ARCHIVE="${KOKORO_MODEL_NAME}.tar.bz2"
 KOKORO_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/${KOKORO_ARCHIVE}"
 
@@ -50,23 +50,23 @@ tar -xjf "$TMP_DIR/$KOKORO_ARCHIVE" -C "$TMP_DIR"
 
 KOKORO_SRC="$TMP_DIR/$KOKORO_MODEL_NAME"
 if [[ ! -d "$KOKORO_SRC" ]]; then
-  KOKORO_SRC="$(find "$TMP_DIR" -maxdepth 2 -type f -name "model.int8.onnx" -exec dirname {} \; | head -n 1)"
+  KOKORO_SRC="$(find "$TMP_DIR" -maxdepth 2 -type f -name "model.onnx" -exec dirname {} \; | head -n 1)"
 fi
 
-if [[ -z "$KOKORO_SRC" || ! -f "$KOKORO_SRC/model.int8.onnx" ]]; then
-  echo "ERRORE: File model.int8.onnx non trovato nell'archivio $KOKORO_ARCHIVE" >&2
+if [[ -z "$KOKORO_SRC" || ! -f "$KOKORO_SRC/model.onnx" ]]; then
+  echo "ERRORE: File model.onnx non trovato nell'archivio $KOKORO_ARCHIVE" >&2
   exit 1
 fi
 
 rm -rf "$KOKORO_ASSETS_DIR"
 mkdir -p "$KOKORO_ASSETS_DIR"
 
-cp -f "$KOKORO_SRC/model.int8.onnx" "$KOKORO_ASSETS_DIR/"
+cp -f "$KOKORO_SRC/model.onnx" "$KOKORO_ASSETS_DIR/"
 cp -f "$KOKORO_SRC/voices.bin" "$KOKORO_ASSETS_DIR/"
 cp -f "$KOKORO_SRC/tokens.txt" "$KOKORO_ASSETS_DIR/"
 cp -R "$KOKORO_SRC/espeak-ng-data" "$KOKORO_ASSETS_DIR/"
 
-echo "v1.0-it" > "$KOKORO_ASSETS_DIR/.kokoro_asset_version"
+echo "v1.0-fp32-it" > "$KOKORO_ASSETS_DIR/.kokoro_asset_version"
 
 echo ""
 echo "✅ Asset incorporati con successo:"

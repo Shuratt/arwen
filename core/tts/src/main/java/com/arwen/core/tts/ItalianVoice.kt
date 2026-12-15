@@ -19,6 +19,8 @@ enum class ItalianVoice(
         description = "Voce maschile italiana naturale",
     );
 
+    fun opposite(): ItalianVoice = if (this == SARA) NICOLA else SARA
+
     companion object {
         fun fromId(id: String?): ItalianVoice =
             entries.firstOrNull { it.id == id } ?: SARA

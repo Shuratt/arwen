@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.arwen.core.database.dao.BookmarkDao
 import com.arwen.core.database.entity.BookmarkEntity
+import com.arwen.core.database.preferences.ReaderTheme
 import com.arwen.core.player.AudiobookPlayerController
 import com.arwen.core.player.AudiobookPlayerState
 import com.arwen.core.player.SleepTimerOption
@@ -57,11 +58,30 @@ class AudiobookPlayerViewModel @Inject constructor(
 
     fun setVoice(voice: ItalianVoice) = playerController.setVoice(voice)
 
+    fun toggleDualVoice() = playerController.toggleDualVoice()
+
     fun setSpeechRate(rate: Float) = playerController.setSpeechRate(rate)
 
     fun toggleAutoScroll() = playerController.toggleAutoScroll()
 
+    fun setReaderTheme(theme: ReaderTheme) = playerController.setReaderTheme(theme)
+
+    fun setReaderFontSizeSp(sizeSp: Float) = playerController.setReaderFontSizeSp(sizeSp)
+
+    fun setReaderLineHeightMultiplier(multiplier: Float) =
+        playerController.setReaderLineHeightMultiplier(multiplier)
+
+    fun toggleReaderSerifFont() = playerController.toggleReaderSerifFont()
+
     fun setSleepTimer(option: SleepTimerOption) = playerController.setSleepTimer(option)
+
+    fun pregenerateCurrentChapter() = playerController.pregenerateCurrentChapter()
+
+    fun cancelPregeneration() = playerController.cancelPregeneration()
+
+    fun exportCurrentChapterToM4a() = playerController.exportCurrentChapterToM4a()
+
+    fun dismissActionMessage() = playerController.dismissActionMessage()
 
     fun addBookmark(note: String = "") {
         viewModelScope.launch {

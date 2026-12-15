@@ -14,6 +14,7 @@ data class ExtractedBlock(
     val rawText: String,
     val normalizedText: String,
     val isHeading: Boolean,
+    val isDialogue: Boolean = false,
     val locatorJson: String,
 )
 

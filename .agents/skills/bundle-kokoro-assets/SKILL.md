@@ -1,6 +1,6 @@
 ---
 name: bundle-kokoro-assets
-description: Scarica e integra in :core:tts le librerie native Sherpa-ONNX arm64-v8a, i wrapper Kotlin ufficiali di Tts.kt e il modello vocale neurale kokoro-int8-multi-lang-v1_0 (unico pacchetto Kokoro INT8 ufficiale con if_sara e im_nicola).
+description: Scarica e integra in :core:tts le librerie native Sherpa-ONNX arm64-v8a, i wrapper Kotlin ufficiali di Tts.kt e il modello vocale neurale FP32 kokoro-multi-lang-v1_0 (massima fedeltà con if_sara e im_nicola).
 ---
 
 # Skill: Bundle Kokoro Assets

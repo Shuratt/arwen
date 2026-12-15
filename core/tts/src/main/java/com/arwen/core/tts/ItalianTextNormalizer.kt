@@ -2,15 +2,20 @@ package com.arwen.core.tts
 
 import java.util.Locale
 
+data class NormalizedSegment(
+    val text: String,
+    val isDialogue: Boolean,
+)
+
 /**
  * Normalizzatore linguistico per testi letterari italiani (EPUB/PDF) destinati a sintesi vocale Kokoro.
  *
  * Operazioni principali:
  * - Rimozione di URL, richiami di nota (`[1]`, `*`), numeri di pagina isolati e intestazioni ripetute.
- * - Normalizzazione di virgolette e trattini di dialogo italiani (`«...»`, `—`, `–`) per evitare letture metalliche.
+ * - Estrazione consapevole dei dialoghi italiani (`«...»`, `“...”`, `— ...`) per supporto doppia voce.
+ * - Normalizzazione di virgolette e trattini di dialogo italiani per evitare letture metalliche.
  * - Espansione di abbreviazioni comuni (`Cap.`, `pag.`, `ecc.`, `dott.`, `prof.`, ecc.).
- * - Conversione di numeri romani in titoli (`Cap. IV` -> `Capitolo quarto`, `Parte II` -> `Parte seconda`)
- *   e di numeri cardinali associati a riferimenti editoriali (`pag. 24` -> `pagina ventiquattro`).
+ * - Conversione di numeri romani in titoli (`Cap. IV` -> `Capitolo quarto`) e numeri cardinali editoriali.
  */
 object ItalianTextNormalizer {
 
@@ -21,13 +26,14 @@ object ItalianTextNormalizer {
     private val MULTIPLE_SPACES_REGEX = Regex("""[ \t\u00A0]+""")
     private val MULTIPLE_NEWLINES_REGEX = Regex("""\n{3,}""")
 
-    // Titoli con numero romano: es. "Cap. IV", "Capitolo XII", "Parte III", "Libro II", "Sezione V"
+    // Dialoghi italiani: caporali «...», virgolette curve “...”, o battuta aperta con lineetta — ...
+    private val DIALOGUE_SPAN_REGEX = Regex("""«[^»]+»|“[^”]+”|(?m)^\s*[—–]\s+[^—–\n]+(?=\s+[—–]|$)""")
+
     private val ROMAN_HEADING_REGEX = Regex(
         """\b(Cap\.?|Capitolo|Parte|Sezione|Sez\.?|Libro|Atto|Scena|Canto|Tomo|Vol\.?|Volume)\s+([IVXLCDM]+)\b""",
         RegexOption.IGNORE_CASE,
     )
 
-    // Riferimento pagina con numero arabo: es. "pag. 24", "pagg. 12", "p. 8"
     private val PAGE_NUMBER_REGEX = Regex(
         """\b(pag\.?|pagg\.?|pagina|pagine)\s+(\d{1,4})\b""",
         RegexOption.IGNORE_CASE,
@@ -64,15 +70,62 @@ object ItalianTextNormalizer {
         "scena",
     )
 
-    /**
-     * Normalizza un testo grezzo di capitolo/pagina rimuovendo eventuali intestazioni ripetute.
-     */
     fun normalize(
         rawText: String,
         repeatedHeaders: Set<String> = emptySet(),
     ): String {
-        if (rawText.isBlank()) return ""
+        val preCleaned = preCleanLines(rawText, repeatedHeaders)
+        if (preCleaned.isBlank()) return ""
+        return normalizeFragment(preCleaned)
+    }
 
+    /**
+     * Divide il testo in segmenti normalizzati preservando l'informazione `isDialogue`
+     * (utile per pause prosodiche dedicate e per la modalità doppia voce narratore/dialoghi).
+     */
+    fun extractDialogueAwareSegments(
+        rawText: String,
+        repeatedHeaders: Set<String> = emptySet(),
+    ): List<NormalizedSegment> {
+        val preCleaned = preCleanLines(rawText, repeatedHeaders)
+        if (preCleaned.isBlank()) return emptyList()
+
+        val matches = DIALOGUE_SPAN_REGEX.findAll(preCleaned).toList()
+        if (matches.isEmpty()) {
+            val normalized = normalizeFragment(preCleaned)
+            return if (normalized.isEmpty()) emptyList() else listOf(NormalizedSegment(normalized, isDialogue = false))
+        }
+
+        val segments = mutableListOf<NormalizedSegment>()
+        var cursor = 0
+        for (match in matches) {
+            if (match.range.first > cursor) {
+                val narrationRaw = preCleaned.substring(cursor, match.range.first)
+                val narrationNorm = normalizeFragment(narrationRaw)
+                if (narrationNorm.isNotEmpty()) {
+                    segments += NormalizedSegment(narrationNorm, isDialogue = false)
+                }
+            }
+            val dialogueNorm = normalizeFragment(match.value)
+            if (dialogueNorm.isNotEmpty()) {
+                segments += NormalizedSegment(dialogueNorm, isDialogue = true)
+            }
+            cursor = match.range.last + 1
+        }
+        if (cursor < preCleaned.length) {
+            val tailNorm = normalizeFragment(preCleaned.substring(cursor))
+            if (tailNorm.isNotEmpty()) {
+                segments += NormalizedSegment(tailNorm, isDialogue = false)
+            }
+        }
+        return segments
+    }
+
+    private fun preCleanLines(
+        rawText: String,
+        repeatedHeaders: Set<String>,
+    ): String {
+        if (rawText.isBlank()) return ""
         val normalizedRepeated = repeatedHeaders
             .map { it.trim().lowercase(Locale.ITALIAN) }
             .filter { it.isNotEmpty() }
@@ -94,36 +147,27 @@ object ItalianTextNormalizer {
 
         var text = cleanedLines.joinToString("\n")
         text = MULTIPLE_NEWLINES_REGEX.replace(text, "\n\n")
-
-        // Rimozione URL e richiami di nota
         text = URL_REGEX.replace(text, "")
         text = FOOTNOTE_BRACKET_REGEX.replace(text, "")
         text = FOOTNOTE_ASTERISK_SUFFIX_REGEX.replace(text, "$1")
+        return text
+    }
 
-        // Gestione dialoghi italiani: caporali e lineette lunghe
-        text = normalizeItalianDialogues(text)
-
-        // Espansione numeri romani nei titoli e numeri arabi nei riferimenti di pagina
+    private fun normalizeFragment(fragment: String): String {
+        var text = normalizeItalianDialogues(fragment)
         text = expandRomanHeadings(text)
         text = expandPageNumbers(text)
 
-        // Espansione abbreviazioni editoriali comuni
         for ((pattern, replacement) in ABBREVIATIONS) {
             text = pattern.replace(text, replacement)
         }
 
-        // Pulizia spaziature e punteggiatura ridondante
         text = text.lines().joinToString("\n") { line ->
             MULTIPLE_SPACES_REGEX.replace(line, " ").trim()
         }
-        text = MULTIPLE_NEWLINES_REGEX.replace(text, "\n\n").trim()
-
-        return text
+        return MULTIPLE_NEWLINES_REGEX.replace(text, "\n\n").trim()
     }
 
-    /**
-     * Rimuove solo righe duplicate ricorrenti (es. intestazioni di testata estratte da PDF multi-pagina).
-     */
     fun detectRepeatedHeaders(pages: List<String>): Set<String> {
         if (pages.size < 3) return emptySet()
         val lineCounts = mutableMapOf<String, Int>()
@@ -144,16 +188,12 @@ object ItalianTextNormalizer {
 
     private fun normalizeItalianDialogues(input: String): String {
         var out = input
-        // Sostituisce le virgolette caporali e tipografiche con pause leggere naturali
         out = out.replace("«", ", ").replace("»", ", ")
         out = out.replace("“", "\"").replace("”", "\"")
         out = out.replace("‘", "'").replace("’", "'")
-        // Lineetta di apertura dialogo a inizio riga o dopo punto/a capo -> pausa breve
         out = out.replace(Regex("""(?m)^\s*[—–-]\s+"""), "")
-        // Lineetta incidentale interna -> virgola per respiro naturale
         out = out.replace(Regex("""\s+[—–]\s+"""), ", ")
         out = out.replace("—", ", ")
-        // Ripulisci virgole duplicate o attaccate a punteggiatura forte
         out = out.replace(Regex("""([.!?])\s*,"""), "$1")
         out = out.replace(Regex("""^,\s*"""), "")
         out = out.replace(Regex("""\n,\s*"""), "\n")
@@ -185,12 +225,9 @@ object ItalianTextNormalizer {
 
     private fun expandHeadingLabel(raw: String): String =
         when (raw.lowercase(Locale.ITALIAN).trimEnd('.')) {
-            "cap" -> "Capitolo"
-            "capitolo" -> "Capitolo"
-            "sez" -> "Sezione"
-            "sezione" -> "Sezione"
-            "vol" -> "Volume"
-            "volume" -> "Volume"
+            "cap", "capitolo" -> "Capitolo"
+            "sez", "sezione" -> "Sezione"
+            "vol", "volume" -> "Volume"
             "parte" -> "Parte"
             "libro" -> "Libro"
             "atto" -> "Atto"
@@ -250,7 +287,6 @@ object ItalianTextNormalizer {
             in 21..99 -> {
                 val stem = intToItalianCardinal(number)
                 val trimmed = if (stem.endsWith("a") || stem.endsWith("e") || stem.endsWith("o") || stem.endsWith("i")) {
-                    // In italiano "ventitreesimo", "ventiquattresimo", ecc.; per 3 finale -> "tre" resta "tre" + esimo
                     if (number % 10 == 3 || number % 10 == 6) stem else stem.dropLast(1)
                 } else {
                     stem

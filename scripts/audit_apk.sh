@@ -27,7 +27,7 @@ echo "==> [2/3] Audit contenuti APK ($APK_PATH)..."
 APK_LISTING="$(unzip -l "$APK_PATH")"
 
 REQUIRED_ENTRIES=(
-  "assets/kokoro/model.int8.onnx"
+  "assets/kokoro/model.onnx"
   "assets/kokoro/voices.bin"
   "assets/kokoro/tokens.txt"
   "assets/kokoro/espeak-ng-data/"

@@ -1,8 +1,8 @@
 # Regola 02 — Kokoro TTS Incorporato e Pipeline Italiana
 
 1. **Asset e Packaging Obbligatori in `:core:tts`:**
-   - Modello `kokoro-int8-multi-lang-v1_0` (modello Kokoro INT8 multilingua che include le voci italiane native `if_sara` e `im_nicola`; `v1_1` upstream è solo cinese/inglese) in `core/tts/src/main/assets/kokoro/`:
-     - `model.int8.onnx`
+   - Modello FP32 `kokoro-multi-lang-v1_0` (massima fedeltà acustica senza quantizzazione INT8, con voci italiane native `if_sara` e `im_nicola`) in `core/tts/src/main/assets/kokoro/`:
+     - `model.onnx`
      - `voices.bin`
      - `tokens.txt`
      - `espeak-ng-data/`

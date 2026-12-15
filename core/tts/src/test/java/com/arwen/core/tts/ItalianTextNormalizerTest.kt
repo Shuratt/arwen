@@ -64,4 +64,18 @@ class ItalianTextNormalizerTest {
         val normalized = ItalianTextNormalizer.normalize(pages[1], repeatedHeaders = headers)
         assertThat(normalized).isEqualTo("Seconda pagina del romanzo.")
     }
+
+    @Test
+    fun `extracts dialogue segments separately from narration for dual voice mode`() {
+        val raw = "Renzo guardò il lago. «Partiremo domani mattina» disse sottovoce."
+        val segments = ItalianTextNormalizer.extractDialogueAwareSegments(raw)
+
+        assertThat(segments).hasSize(3)
+        assertThat(segments[0].isDialogue).isFalse()
+        assertThat(segments[0].text).contains("Renzo guardò il lago.")
+        assertThat(segments[1].isDialogue).isTrue()
+        assertThat(segments[1].text).contains("Partiremo domani mattina")
+        assertThat(segments[2].isDialogue).isFalse()
+        assertThat(segments[2].text).contains("disse sottovoce.")
+    }
 }
