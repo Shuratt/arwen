@@ -11,7 +11,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import org.readium.adapters.pdfium.document.PdfiumDocumentFactory
+import org.readium.adapter.pdfium.document.PdfiumDocumentFactory
 import org.readium.r2.shared.ExperimentalReadiumApi
 import org.readium.r2.shared.publication.Link
 import org.readium.r2.shared.publication.Locator
@@ -23,7 +23,7 @@ import org.readium.r2.shared.util.Url
 import org.readium.r2.shared.util.asset.AssetRetriever
 import org.readium.r2.shared.util.http.DefaultHttpClient
 import org.readium.r2.shared.util.mediatype.MediaType
-import org.readium.r2.shared.util.toUrl
+import org.readium.r2.shared.util.toAbsoluteUrl
 import org.readium.r2.streamer.PublicationOpener
 import org.readium.r2.streamer.parser.DefaultPublicationParser
 import java.io.File
@@ -156,18 +156,18 @@ class EbookRepository @Inject constructor(
     }
 
     private suspend fun openPublication(uri: Uri): Result<Publication> {
-        val url = uri.toUrl()
+        val url = uri.toAbsoluteUrl()
             ?: return Result.failure(IllegalArgumentException("URI SAF non valido: $uri"))
-        val asset = assetRetriever.retrieve(url).getOrElse { error ->
-            return Result.failure(IllegalStateException("Impossibile accedere al file ebook: $error"))
+        val asset = assetRetriever.retrieve(url).getOrNull()
+            ?: return Result.failure(IllegalStateException("Impossibile accedere al file ebook"))
+        val opened = publicationOpener.open(asset, allowUserInteraction = false)
+        val publication = opened.getOrNull()
+        return if (publication != null) {
+            Result.success(publication)
+        } else {
+            asset.close()
+            Result.failure(IllegalStateException("Impossibile aprire la pubblicazione: $opened"))
         }
-        return publicationOpener.open(asset, allowUserInteraction = false).fold(
-            onSuccess = { Result.success(it) },
-            onFailure = { error ->
-                asset.close()
-                Result.failure(IllegalStateException("Impossibile aprire la pubblicazione: $error"))
-            },
-        )
     }
 
     private fun buildChapterTree(publication: Publication): List<ChapterNode> {
@@ -253,7 +253,7 @@ class EbookRepository @Inject constructor(
                 val normalized = ItalianTextNormalizer.normalize(raw)
                 if (normalized.isEmpty()) continue
 
-                val isHeading = element.role == Content.TextElement.Role.Heading
+                val isHeading = element.role is Content.TextElement.Role.Heading
                 blocks += ExtractedBlock(
                     index = blockIdx++,
                     rawText = raw,

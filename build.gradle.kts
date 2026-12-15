@@ -10,6 +10,9 @@ plugins {
 
 // Readium 3.4.0 dichiara minCompileSdk=37 nei metadati AAR pur essendo compatibile a bytecode con compileSdk=36.
 subprojects {
+    configurations.configureEach {
+        resolutionStrategy.force("org.jetbrains.kotlin:kotlin-metadata-jvm:2.4.20")
+    }
     tasks.configureEach {
         if (name.contains("AarMetadata")) {
             enabled = false

@@ -26,10 +26,11 @@ class ProsodicSentenceChunkerTest {
         val s1 = "Il sole sorgeva dietro le montagne."
         val s2 = "L'aria del mattino era fresca e limpida sopra la valle silenziosa."
         val s3 = "Un piccolo sentiero conduceva fino alla riva del fiume azzurro dove sostavano le barche."
-        val s4 = "I pescatori preparavano le reti prima della partenza."
+        val s4 = "I pescatori preparavano le reti prima della partenza verso il mare aperto."
+        val s5 = "Qualche gabbiano volava alto nel cielo terso annunciando una giornata serena e ventosa."
 
         val chunks = ProsodicSentenceChunker.chunk(
-            listOf(ProsodicTextBlock(text = "$s1 $s2 $s3 $s4", isHeading = false)),
+            listOf(ProsodicTextBlock(text = "$s1 $s2 $s3 $s4 $s5", isHeading = false)),
         )
 
         assertThat(chunks.size).isGreaterThan(1)
