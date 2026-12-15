@@ -1,0 +1,879 @@
+package com.arwen.core.player
+
+import android.content.ComponentName
+import android.content.Context
+import android.net.Uri
+import androidx.core.content.ContextCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.arwen.core.database.dao.BookDao
+import com.arwen.core.database.dao.BookmarkDao
+import com.arwen.core.database.dao.ReadingProgressDao
+import com.arwen.core.database.entity.BookEntity
+import com.arwen.core.database.entity.BookmarkEntity
+import com.arwen.core.database.entity.ReadingProgressEntity
+import com.arwen.core.database.preferences.PlayerPreferencesRepository
+import com.arwen.core.ebook.ChapterNode
+import com.arwen.core.ebook.EbookRepository
+import com.arwen.core.ebook.ExtractedBlock
+import com.arwen.core.tts.ItalianVoice
+import com.arwen.core.tts.KokoroTtsSynthesizer
+import com.arwen.core.tts.ProsodicSentenceChunker
+import com.arwen.core.tts.ProsodicTextBlock
+import com.arwen.core.tts.SpeechChunk
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import javax.inject.Inject
+import javax.inject.Singleton
+
+enum class SleepTimerOption(val label: String, val minutes: Int?) {
+    OFF("Disattivato", null),
+    MIN_15("15 minuti", 15),
+    MIN_30("30 minuti", 30),
+    MIN_60("60 minuti", 60),
+    END_OF_CHAPTER("Fine capitolo corrente", null),
+}
+
+data class ReaderSentence(
+    val index: Int,
+    val text: String,
+    val displayText: String,
+    val isHeading: Boolean,
+    val pauseAfterMs: Long,
+    val locatorJson: String,
+)
+
+data class AudiobookPlayerState(
+    val book: BookEntity? = null,
+    val chapterTree: List<ChapterNode> = emptyList(),
+    val flatChapters: List<ChapterNode> = emptyList(),
+    val currentChapterIndex: Int = 0,
+    val sentences: List<ReaderSentence> = emptyList(),
+    val currentSentenceIndex: Int = 0,
+    val isLoadingBook: Boolean = false,
+    val isSynthesizing: Boolean = false,
+    val isPlaying: Boolean = false,
+    val currentPositionMs: Long = 0L,
+    val currentDurationMs: Long = 0L,
+    val activeVoice: ItalianVoice = ItalianVoice.SARA,
+    val speechRate: Float = 1.0f,
+    val autoScrollEnabled: Boolean = true,
+    val sleepTimerOption: SleepTimerOption = SleepTimerOption.OFF,
+    val sleepTimerRemainingMs: Long? = null,
+    val errorMessage: String? = null,
+) {
+    val currentChapter: ChapterNode?
+        get() = flatChapters.getOrNull(currentChapterIndex)
+
+    val currentSentence: ReaderSentence?
+        get() = sentences.getOrNull(currentSentenceIndex)
+
+    val chapterProgressFraction: Float
+        get() = if (sentences.isEmpty()) 0f else (currentSentenceIndex + 1).toFloat() / sentences.size.toFloat()
+
+    val totalProgression: Double
+        get() {
+            if (flatChapters.isEmpty()) return 0.0
+            val chapterWeight = 1.0 / flatChapters.size.toDouble()
+            val insideChapter = if (sentences.isEmpty()) 0.0 else (currentSentenceIndex.toDouble() / sentences.size.toDouble())
+            return ((currentChapterIndex.toDouble() + insideChapter) * chapterWeight).coerceIn(0.0, 1.0)
+        }
+}
+
+/**
+ * Orchestratore centrale della riproduzione audiolibro:
+ * - Carica i capitoli da Readium (`EbookRepository`) e normalizza le frasi prosodiche.
+ * - Esegue pre-sintesi Sliding-Window (`N`, `N+1`, `N+2`, `N+3`) con Kokoro TTS su cache LRU.
+ * - Pilota `AudiobookPlaybackService` via Media3 `MediaController`.
+ * - Applica Smart Rewind (2s dopo pausa > 5 minuti), Sleep Timer e salvataggio automatico ogni 5s.
+ */
+@Singleton
+class AudiobookPlayerController @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val bookDao: BookDao,
+    private val readingProgressDao: ReadingProgressDao,
+    private val bookmarkDao: BookmarkDao,
+    private val preferencesRepository: PlayerPreferencesRepository,
+    private val ebookRepository: EbookRepository,
+    private val synthesizer: KokoroTtsSynthesizer,
+    private val audioCache: TtsAudioCache,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val queueMutex = Mutex()
+
+    private val _state = MutableStateFlow(AudiobookPlayerState())
+    val state: StateFlow<AudiobookPlayerState> = _state.asStateFlow()
+
+    private var mediaController: MediaController? = null
+    private var controllerDeferred: CompletableDeferred<MediaController>? = null
+
+    private var prefetchJob: Job? = null
+    private var progressTickJob: Job? = null
+    private var sleepTimerJob: Job? = null
+
+    private var lastPausedAtEpochMs: Long? = null
+    private var queuedSentenceIndices: MutableList<Int> = mutableListOf()
+    private var generationEpoch: Long = 0L
+
+    init {
+        scope.launch {
+            val prefs = preferencesRepository.preferences.first()
+            _state.update {
+                it.copy(
+                    activeVoice = ItalianVoice.fromId(prefs.voiceId),
+                    speechRate = prefs.speechRate,
+                    autoScrollEnabled = prefs.autoScrollEnabled,
+                )
+            }
+        }
+    }
+
+    suspend fun openBook(bookId: String) {
+        val book = withContext(Dispatchers.IO) { bookDao.getBookById(bookId) } ?: return
+        _state.update {
+            it.copy(
+                book = book,
+                isLoadingBook = true,
+                errorMessage = null,
+            )
+        }
+
+        withContext(Dispatchers.IO) {
+            bookDao.updateLastOpened(bookId, System.currentTimeMillis())
+        }
+
+        val treeResult = ebookRepository.loadChapterTree(book.safUri)
+        if (treeResult.isFailure) {
+            _state.update {
+                it.copy(
+                    isLoadingBook = false,
+                    errorMessage = treeResult.exceptionOrNull()?.message
+                        ?: "Errore durante l'apertura del libro",
+                )
+            }
+            return
+        }
+
+        val tree = treeResult.getOrThrow()
+        val flat = ebookRepository.flattenChapters(tree)
+        val savedProgress = withContext(Dispatchers.IO) { readingProgressDao.getProgress(bookId) }
+
+        val targetChapterIndex = savedProgress?.let { progress ->
+            val idx = flat.indexOfFirst { it.href == progress.chapterHref }
+            if (idx >= 0) idx else 0
+        } ?: 0
+
+        val targetSentenceIndex = savedProgress?.sentenceIndex ?: 0
+        val targetPositionMs = savedProgress?.audioPositionMs ?: 0L
+
+        _state.update {
+            it.copy(
+                chapterTree = tree,
+                flatChapters = flat,
+            )
+        }
+
+        loadChapterInternal(
+            chapterIndex = targetChapterIndex,
+            initialSentenceIndex = targetSentenceIndex,
+            initialPositionMs = targetPositionMs,
+            autoPlay = false,
+        )
+    }
+
+    fun selectChapter(chapterIndex: Int, autoPlay: Boolean = true) {
+        scope.launch {
+            loadChapterInternal(
+                chapterIndex = chapterIndex,
+                initialSentenceIndex = 0,
+                initialPositionMs = 0L,
+                autoPlay = autoPlay,
+            )
+        }
+    }
+
+    fun nextChapter() {
+        val current = _state.value
+        val next = current.currentChapterIndex + 1
+        if (next < current.flatChapters.size) {
+            selectChapter(next, autoPlay = true)
+        }
+    }
+
+    fun previousChapter() {
+        val current = _state.value
+        val prev = current.currentChapterIndex - 1
+        if (prev >= 0) {
+            selectChapter(prev, autoPlay = true)
+        }
+    }
+
+    fun playSentence(sentenceIndex: Int) {
+        val current = _state.value
+        if (sentenceIndex !in current.sentences.indices) return
+        scope.launch {
+            prepareAndStartSentence(
+                sentenceIndex = sentenceIndex,
+                seekPositionMs = 0L,
+                autoPlay = true,
+            )
+        }
+    }
+
+    fun togglePlayPause() {
+        scope.launch {
+            val controller = ensureMediaController()
+            if (controller.isPlaying) {
+                pauseInternal(controller)
+            } else {
+                resumeOrStartPlayback(controller)
+            }
+        }
+    }
+
+    fun pauseAndPersist() {
+        scope.launch {
+            mediaController?.let { controller ->
+                if (controller.isPlaying) {
+                    pauseInternal(controller)
+                } else {
+                    persistCurrentProgress()
+                }
+            } ?: persistCurrentProgress()
+        }
+    }
+
+    /**
+     * Salva immediatamente l'avanzamento su Room senza interrompere la riproduzione in background
+     * (es. quando lo schermo viene spento o l'app passa in background su onPause/onStop).
+     */
+    fun persistProgressNow() {
+        scope.launch {
+            mediaController?.let { controller ->
+                _state.update {
+                    it.copy(currentPositionMs = controller.currentPosition.coerceAtLeast(0L))
+                }
+            }
+            persistCurrentProgress()
+        }
+    }
+
+    fun seekBackward15s() {
+        seekRelativeMs(-15_000L)
+    }
+
+    fun seekForward30s() {
+        seekRelativeMs(30_000L)
+    }
+
+    fun setVoice(voice: ItalianVoice) {
+        if (_state.value.activeVoice == voice) return
+        scope.launch {
+            val wasPlaying = _state.value.isPlaying
+            val sentenceIndex = _state.value.currentSentenceIndex
+            _state.update { it.copy(activeVoice = voice) }
+            preferencesRepository.setVoiceId(voice.id)
+            if (_state.value.sentences.isNotEmpty()) {
+                prepareAndStartSentence(sentenceIndex, seekPositionMs = 0L, autoPlay = wasPlaying)
+            }
+        }
+    }
+
+    fun setSpeechRate(rate: Float) {
+        val clamped = rate.coerceIn(0.75f, 2.0f)
+        if (_state.value.speechRate == clamped) return
+        scope.launch {
+            val wasPlaying = _state.value.isPlaying
+            val sentenceIndex = _state.value.currentSentenceIndex
+            _state.update { it.copy(speechRate = clamped) }
+            preferencesRepository.setSpeechRate(clamped)
+            if (_state.value.sentences.isNotEmpty()) {
+                prepareAndStartSentence(sentenceIndex, seekPositionMs = 0L, autoPlay = wasPlaying)
+            }
+        }
+    }
+
+    fun toggleAutoScroll() {
+        val next = !_state.value.autoScrollEnabled
+        _state.update { it.copy(autoScrollEnabled = next) }
+        scope.launch {
+            preferencesRepository.setAutoScrollEnabled(next)
+        }
+    }
+
+    fun setSleepTimer(option: SleepTimerOption) {
+        sleepTimerJob?.cancel()
+        _state.update {
+            it.copy(
+                sleepTimerOption = option,
+                sleepTimerRemainingMs = option.minutes?.let { min -> min * 60_000L },
+            )
+        }
+
+        val minutes = option.minutes ?: return
+        sleepTimerJob = scope.launch {
+            var remainingMs = minutes * 60_000L
+            while (remainingMs > 0L && isActive) {
+                delay(1_000L)
+                remainingMs = (remainingMs - 1_000L).coerceAtLeast(0L)
+                _state.update { it.copy(sleepTimerRemainingMs = remainingMs) }
+            }
+            if (isActive) {
+                mediaController?.let { pauseInternal(it) }
+                _state.update {
+                    it.copy(
+                        sleepTimerOption = SleepTimerOption.OFF,
+                        sleepTimerRemainingMs = null,
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun addBookmark(note: String = "") {
+        val current = _state.value
+        val book = current.book ?: return
+        val chapter = current.currentChapter ?: return
+        val sentence = current.currentSentence ?: return
+
+        withContext(Dispatchers.IO) {
+            bookmarkDao.insert(
+                BookmarkEntity(
+                    bookId = book.id,
+                    chapterHref = chapter.href,
+                    chapterTitle = chapter.title,
+                    sentenceIndex = sentence.index,
+                    excerpt = sentence.displayText.take(160),
+                    note = note.trim(),
+                    createdAtEpochMs = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
+    fun jumpToBookmark(bookmark: BookmarkEntity) {
+        scope.launch {
+            val current = _state.value
+            val chapterIdx = current.flatChapters.indexOfFirst { it.href == bookmark.chapterHref }
+            if (chapterIdx >= 0) {
+                if (chapterIdx == current.currentChapterIndex) {
+                    prepareAndStartSentence(bookmark.sentenceIndex, seekPositionMs = 0L, autoPlay = true)
+                } else {
+                    loadChapterInternal(
+                        chapterIndex = chapterIdx,
+                        initialSentenceIndex = bookmark.sentenceIndex,
+                        initialPositionMs = 0L,
+                        autoPlay = true,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun loadChapterInternal(
+        chapterIndex: Int,
+        initialSentenceIndex: Int,
+        initialPositionMs: Long,
+        autoPlay: Boolean,
+    ) {
+        val current = _state.value
+        val book = current.book ?: return
+        val chapter = current.flatChapters.getOrNull(chapterIndex) ?: return
+        val nextChapter = current.flatChapters.getOrNull(chapterIndex + 1)
+
+        _state.update {
+            it.copy(
+                isLoadingBook = true,
+                currentChapterIndex = chapterIndex,
+                errorMessage = null,
+            )
+        }
+
+        val blocksResult = ebookRepository.extractChapterBlocks(
+            safUri = book.safUri,
+            chapterHref = chapter.href,
+            chapterTitle = chapter.title,
+            nextChapterHref = nextChapter?.href,
+        )
+
+        if (blocksResult.isFailure) {
+            _state.update {
+                it.copy(
+                    isLoadingBook = false,
+                    errorMessage = blocksResult.exceptionOrNull()?.message
+                        ?: "Impossibile estrarre il testo del capitolo",
+                )
+            }
+            return
+        }
+
+        val blocks = blocksResult.getOrThrow()
+        val readerSentences = buildReaderSentences(blocks)
+        val clampedSentenceIndex = initialSentenceIndex.coerceIn(
+            0,
+            (readerSentences.size - 1).coerceAtLeast(0),
+        )
+
+        _state.update {
+            it.copy(
+                isLoadingBook = false,
+                sentences = readerSentences,
+                currentSentenceIndex = clampedSentenceIndex,
+                currentPositionMs = initialPositionMs,
+            )
+        }
+
+        if (readerSentences.isNotEmpty() && autoPlay) {
+            prepareAndStartSentence(
+                sentenceIndex = clampedSentenceIndex,
+                seekPositionMs = initialPositionMs,
+                autoPlay = true,
+            )
+        } else {
+            persistCurrentProgress()
+        }
+    }
+
+    private fun buildReaderSentences(blocks: List<ExtractedBlock>): List<ReaderSentence> {
+        if (blocks.isEmpty()) return emptyList()
+        val prosodicBlocks = blocks.map {
+            ProsodicTextBlock(text = it.normalizedText, isHeading = it.isHeading)
+        }
+        val chunks: List<SpeechChunk> = ProsodicSentenceChunker.chunk(prosodicBlocks)
+        return chunks.map { chunk ->
+            val sourceBlock = blocks.getOrNull(chunk.sourceBlockIndex)
+            ReaderSentence(
+                index = chunk.index,
+                text = chunk.text,
+                displayText = chunk.text,
+                isHeading = chunk.isHeading,
+                pauseAfterMs = chunk.pauseAfterMs,
+                locatorJson = sourceBlock?.locatorJson ?: "{}",
+            )
+        }
+    }
+
+    private suspend fun resumeOrStartPlayback(controller: MediaController) {
+        val current = _state.value
+        if (current.sentences.isEmpty()) return
+
+        // Smart Rewind: riavvolge di 2 secondi riprendendo dopo una pausa > 5 minuti
+        val pausedAt = lastPausedAtEpochMs
+        val shouldSmartRewind = pausedAt != null &&
+            (System.currentTimeMillis() - pausedAt) > SMART_REWIND_THRESHOLD_MS
+
+        if (controller.mediaItemCount == 0) {
+            val targetPos = if (shouldSmartRewind) {
+                (current.currentPositionMs - SMART_REWIND_MS).coerceAtLeast(0L)
+            } else {
+                current.currentPositionMs
+            }
+            prepareAndStartSentence(
+                sentenceIndex = current.currentSentenceIndex,
+                seekPositionMs = targetPos,
+                autoPlay = true,
+            )
+            return
+        }
+
+        if (shouldSmartRewind) {
+            val rewound = (controller.currentPosition - SMART_REWIND_MS).coerceAtLeast(0L)
+            controller.seekTo(rewound)
+        }
+        lastPausedAtEpochMs = null
+        controller.play()
+        startProgressTicker()
+    }
+
+    private suspend fun pauseInternal(controller: MediaController) {
+        controller.pause()
+        lastPausedAtEpochMs = System.currentTimeMillis()
+        progressTickJob?.cancel()
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                currentPositionMs = controller.currentPosition.coerceAtLeast(0L),
+            )
+        }
+        persistCurrentProgress()
+    }
+
+    private suspend fun prepareAndStartSentence(
+        sentenceIndex: Int,
+        seekPositionMs: Long,
+        autoPlay: Boolean,
+    ) {
+        val currentEpoch = ++generationEpoch
+        prefetchJob?.cancel()
+
+        val stateSnapshot = _state.value
+        val book = stateSnapshot.book ?: return
+        val sentence = stateSnapshot.sentences.getOrNull(sentenceIndex) ?: return
+
+        _state.update {
+            it.copy(
+                currentSentenceIndex = sentenceIndex,
+                isSynthesizing = true,
+                errorMessage = null,
+            )
+        }
+
+        val controller = ensureMediaController()
+        val wavFile = runCatching {
+            synthesizeSentenceIfNeeded(
+                book = book,
+                chapterIndex = stateSnapshot.currentChapterIndex,
+                sentence = sentence,
+                voice = stateSnapshot.activeVoice,
+                speechRate = stateSnapshot.speechRate,
+            )
+        }.getOrElse { err ->
+            _state.update {
+                it.copy(
+                    isSynthesizing = false,
+                    errorMessage = err.message ?: "Errore durante la sintesi vocale Kokoro",
+                )
+            }
+            return
+        }
+
+        if (currentEpoch != generationEpoch) return
+
+        val mediaItem = buildMediaItem(
+            book = book,
+            chapterTitle = stateSnapshot.currentChapter?.title ?: book.title,
+            sentence = sentence,
+            wavFile = wavFile,
+        )
+
+        queueMutex.withLock {
+            queuedSentenceIndices = mutableListOf(sentenceIndex)
+            controller.setMediaItem(mediaItem, seekPositionMs.coerceAtLeast(0L))
+            controller.prepare()
+            if (autoPlay) {
+                lastPausedAtEpochMs = null
+                controller.play()
+                startProgressTicker()
+            }
+        }
+
+        _state.update {
+            it.copy(
+                isSynthesizing = false,
+                isPlaying = autoPlay,
+                currentPositionMs = seekPositionMs.coerceAtLeast(0L),
+            )
+        }
+
+        persistCurrentProgress()
+        launchSlidingWindowPrefetch(startSentenceIndex = sentenceIndex, epoch = currentEpoch)
+    }
+
+    private fun launchSlidingWindowPrefetch(startSentenceIndex: Int, epoch: Long) {
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch {
+            val snapshot = _state.value
+            val book = snapshot.book ?: return@launch
+            val controller = ensureMediaController()
+
+            // Sliding-Window Pre-Fetcher: sintetizza in anticipo solo N+1, N+2 e N+3
+            for (offset in 1..PREFETCH_WINDOW_SIZE) {
+                if (!isActive || epoch != generationEpoch) return@launch
+                val nextIndex = startSentenceIndex + offset
+                val nextSentence = snapshot.sentences.getOrNull(nextIndex) ?: break
+
+                val alreadyQueued = queueMutex.withLock {
+                    queuedSentenceIndices.contains(nextIndex)
+                }
+                if (alreadyQueued) continue
+
+                val wavFile = runCatching {
+                    synthesizeSentenceIfNeeded(
+                        book = book,
+                        chapterIndex = snapshot.currentChapterIndex,
+                        sentence = nextSentence,
+                        voice = snapshot.activeVoice,
+                        speechRate = snapshot.speechRate,
+                    )
+                }.getOrNull() ?: continue
+
+                if (!isActive || epoch != generationEpoch) return@launch
+
+                val mediaItem = buildMediaItem(
+                    book = book,
+                    chapterTitle = snapshot.currentChapter?.title ?: book.title,
+                    sentence = nextSentence,
+                    wavFile = wavFile,
+                )
+
+                queueMutex.withLock {
+                    if (!queuedSentenceIndices.contains(nextIndex) && epoch == generationEpoch) {
+                        queuedSentenceIndices.add(nextIndex)
+                        controller.addMediaItem(mediaItem)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun synthesizeSentenceIfNeeded(
+        book: BookEntity,
+        chapterIndex: Int,
+        sentence: ReaderSentence,
+        voice: ItalianVoice,
+        speechRate: Float,
+    ): File {
+        audioCache.getIfCached(
+            bookId = book.id,
+            chapterIndex = chapterIndex,
+            sentenceIndex = sentence.index,
+            voiceId = voice.id,
+            speechRate = speechRate,
+        )?.let { return it }
+
+        val targetFile = audioCache.fileFor(
+            bookId = book.id,
+            chapterIndex = chapterIndex,
+            sentenceIndex = sentence.index,
+            voiceId = voice.id,
+            speechRate = speechRate,
+        )
+
+        synthesizer.synthesizeToWav(
+            text = sentence.text,
+            voice = voice,
+            speechRate = speechRate,
+            trailingSilenceMs = sentence.pauseAfterMs,
+            outputFile = targetFile,
+        )
+        audioCache.trimToBudget()
+        return targetFile
+    }
+
+    private fun buildMediaItem(
+        book: BookEntity,
+        chapterTitle: String,
+        sentence: ReaderSentence,
+        wavFile: File,
+    ): MediaItem {
+        val metadata = MediaMetadata.Builder()
+            .setTitle(chapterTitle)
+            .setArtist(book.title)
+            .setAlbumTitle(book.author)
+            .setSubtitle(sentence.displayText.take(120))
+            .build()
+
+        return MediaItem.Builder()
+            .setMediaId(sentence.index.toString())
+            .setUri(Uri.fromFile(wavFile))
+            .setMediaMetadata(metadata)
+            .build()
+    }
+
+    private fun seekRelativeMs(deltaMs: Long) {
+        scope.launch {
+            val controller = ensureMediaController()
+            val currentPos = controller.currentPosition.coerceAtLeast(0L)
+            val currentDur = controller.duration.takeIf { it > 0L } ?: 0L
+            val targetPos = currentPos + deltaMs
+
+            when {
+                targetPos < 0L -> {
+                    val prevIdx = _state.value.currentSentenceIndex - 1
+                    if (prevIdx >= 0) {
+                        prepareAndStartSentence(prevIdx, seekPositionMs = 0L, autoPlay = _state.value.isPlaying)
+                    } else {
+                        controller.seekTo(0L)
+                    }
+                }
+                currentDur > 0L && targetPos >= currentDur -> {
+                    val nextIdx = _state.value.currentSentenceIndex + 1
+                    if (nextIdx < _state.value.sentences.size) {
+                        prepareAndStartSentence(nextIdx, seekPositionMs = 0L, autoPlay = _state.value.isPlaying)
+                    } else {
+                        controller.seekTo(currentDur)
+                    }
+                }
+                else -> {
+                    controller.seekTo(targetPos)
+                    _state.update { it.copy(currentPositionMs = targetPos) }
+                }
+            }
+        }
+    }
+
+    private suspend fun ensureMediaController(): MediaController {
+        mediaController?.let { return it }
+        controllerDeferred?.let { return it.await() }
+
+        val deferred = CompletableDeferred<MediaController>()
+        controllerDeferred = deferred
+
+        val sessionToken = SessionToken(
+            context,
+            ComponentName(context, AudiobookPlaybackService::class.java),
+        )
+        val future = MediaController.Builder(context, sessionToken).buildAsync()
+        future.addListener(
+            {
+                runCatching { future.get() }.fold(
+                    onSuccess = { controller ->
+                        attachPlayerListener(controller)
+                        mediaController = controller
+                        deferred.complete(controller)
+                    },
+                    onFailure = { error ->
+                        controllerDeferred = null
+                        deferred.completeExceptionally(error)
+                    },
+                )
+            },
+            ContextCompat.getMainExecutor(context),
+        )
+        return deferred.await()
+    }
+
+    private fun attachPlayerListener(controller: MediaController) {
+        controller.addListener(
+            object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    _state.update { it.copy(isPlaying = isPlaying) }
+                    if (!isPlaying) {
+                        scope.launch { persistCurrentProgress() }
+                    } else {
+                        startProgressTicker()
+                    }
+                }
+
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    val newIndex = mediaItem?.mediaId?.toIntOrNull() ?: return
+                    val current = _state.value
+                    if (newIndex != current.currentSentenceIndex) {
+                        _state.update {
+                            it.copy(
+                                currentSentenceIndex = newIndex,
+                                currentPositionMs = 0L,
+                                currentDurationMs = controller.duration.coerceAtLeast(0L),
+                            )
+                        }
+                        launchSlidingWindowPrefetch(newIndex, generationEpoch)
+                        scope.launch { persistCurrentProgress() }
+                    }
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_READY) {
+                        _state.update {
+                            it.copy(currentDurationMs = controller.duration.coerceAtLeast(0L))
+                        }
+                    } else if (playbackState == Player.STATE_ENDED) {
+                        handleChapterEnded()
+                    }
+                }
+            },
+        )
+    }
+
+    private fun handleChapterEnded() {
+        val current = _state.value
+        val lastQueued = queuedSentenceIndices.lastOrNull() ?: current.currentSentenceIndex
+        if (lastQueued + 1 < current.sentences.size) {
+            scope.launch {
+                prepareAndStartSentence(lastQueued + 1, seekPositionMs = 0L, autoPlay = true)
+            }
+            return
+        }
+
+        if (current.sleepTimerOption == SleepTimerOption.END_OF_CHAPTER) {
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    sleepTimerOption = SleepTimerOption.OFF,
+                    sleepTimerRemainingMs = null,
+                )
+            }
+            scope.launch { persistCurrentProgress() }
+            return
+        }
+
+        val nextChapterIdx = current.currentChapterIndex + 1
+        if (nextChapterIdx < current.flatChapters.size) {
+            selectChapter(nextChapterIdx, autoPlay = true)
+        } else {
+            _state.update { it.copy(isPlaying = false) }
+            scope.launch { persistCurrentProgress() }
+        }
+    }
+
+    private fun startProgressTicker() {
+        progressTickJob?.cancel()
+        progressTickJob = scope.launch {
+            var elapsedSincePersistMs = 0L
+            while (isActive) {
+                delay(500L)
+                val controller = mediaController ?: continue
+                if (controller.isPlaying) {
+                    _state.update {
+                        it.copy(
+                            currentPositionMs = controller.currentPosition.coerceAtLeast(0L),
+                            currentDurationMs = controller.duration.coerceAtLeast(0L),
+                        )
+                    }
+                    elapsedSincePersistMs += 500L
+                    if (elapsedSincePersistMs >= AUTO_SAVE_INTERVAL_MS) {
+                        elapsedSincePersistMs = 0L
+                        persistCurrentProgress()
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun persistCurrentProgress() {
+        val current = _state.value
+        val book = current.book ?: return
+        val chapter = current.currentChapter ?: return
+        val sentence = current.currentSentence
+
+        val entity = ReadingProgressEntity(
+            bookId = book.id,
+            locatorJson = sentence?.locatorJson ?: "{}",
+            chapterHref = chapter.href,
+            chapterTitle = chapter.title,
+            sentenceIndex = current.currentSentenceIndex,
+            audioPositionMs = current.currentPositionMs,
+            totalProgression = current.totalProgression,
+            updatedAtEpochMs = System.currentTimeMillis(),
+        )
+        withContext(Dispatchers.IO) {
+            readingProgressDao.upsert(entity)
+        }
+    }
+
+    companion object {
+        const val PREFETCH_WINDOW_SIZE = 3
+        const val AUTO_SAVE_INTERVAL_MS = 5_000L
+        const val SMART_REWIND_THRESHOLD_MS = 5 * 60_000L
+        const val SMART_REWIND_MS = 2_000L
+    }
+}

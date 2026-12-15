@@ -1,0 +1,25 @@
+# Gradle
+.gradle/
+build/
+**/build/
+
+# IDE & Local config
+local.properties
+.idea/
+*.iml
+.DS_Store
+
+# Signing & Secrets
+*.jks
+*.keystore
+keystore.properties
+
+# Compiled Android packages (source models & jniLibs stay tracked via Git LFS)
+*.apk
+*.ap_
+*.aab
+*.dex
+
+# Explicitly preserve bundled Kokoro assets and arm64-v8a jniLibs
+!core/tts/src/main/assets/kokoro/**
+!core/tts/src/main/jniLibs/arm64-v8a/**
