@@ -548,7 +548,7 @@ private fun CarModeScreen(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxSize()
-                        .alpha(0.22f),
+                        .alpha(0.45f),
                 )
             }
             Column(
