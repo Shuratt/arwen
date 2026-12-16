@@ -112,6 +112,7 @@ data class PlayerPreferences(
     val pauseChapterTitleMs: Long = DEFAULT_PAUSE_CHAPTER_TITLE_MS,
     val activePresetId: String? = "builtin_fluid",
     val customPresets: List<ReadingPreset> = emptyList(),
+    val pcmStreamingEnabled: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_VOICE_ID = "if_sara"
@@ -152,6 +153,7 @@ class PlayerPreferencesRepository @Inject constructor(
         val PAUSE_CHAPTER_TITLE_MS = longPreferencesKey("pause_chapter_title_ms")
         val ACTIVE_PRESET_ID = stringPreferencesKey("active_preset_id")
         val CUSTOM_PRESETS_JSON = stringPreferencesKey("custom_presets_json")
+        val PCM_STREAMING_ENABLED = booleanPreferencesKey("pcm_streaming_enabled")
     }
 
     val preferences: Flow<PlayerPreferences> = context.playerPreferencesDataStore.data.map { prefs ->
@@ -183,6 +185,7 @@ class PlayerPreferencesRepository @Inject constructor(
                 ?: PlayerPreferences.DEFAULT_PAUSE_CHAPTER_TITLE_MS).coerceIn(0L, 2000L),
             activePresetId = prefs[Keys.ACTIVE_PRESET_ID],
             customPresets = decodePresets(prefs[Keys.CUSTOM_PRESETS_JSON]),
+            pcmStreamingEnabled = prefs[Keys.PCM_STREAMING_ENABLED] ?: false,
         )
     }
 
@@ -234,6 +237,12 @@ class PlayerPreferencesRepository @Inject constructor(
     suspend fun setReaderUseSerifFont(useSerif: Boolean) {
         context.playerPreferencesDataStore.edit { prefs ->
             prefs[Keys.USE_SERIF] = useSerif
+        }
+    }
+
+    suspend fun setPcmStreamingEnabled(enabled: Boolean) {
+        context.playerPreferencesDataStore.edit { prefs ->
+            prefs[Keys.PCM_STREAMING_ENABLED] = enabled
         }
     }
 

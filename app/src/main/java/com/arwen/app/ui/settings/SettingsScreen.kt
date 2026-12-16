@@ -248,6 +248,34 @@ fun SettingsScreen(
             }
 
             item {
+                SettingsSectionCard(title = "Riproduzione audio") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Modalità Streaming PCM",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "Invia i campioni audio in un flusso continuo eliminando i micro-stacchi tra i blocchi.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = prefs.pcmStreamingEnabled,
+                            onCheckedChange = viewModel::setPcmStreamingEnabled,
+                        )
+                    }
+                }
+            }
+
+            item {
                 SettingsSectionCard(title = "Pause di punteggiatura e paragrafi") {
                     Text(
                         text = "Regola la durata delle pause (in millisecondi) dopo ogni segno di punteggiatura e tra un paragrafo e l'altro.",

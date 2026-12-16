@@ -20,6 +20,12 @@ data class SynthesizedChunkResult(
     val durationMs: Long,
 )
 
+data class SynthesizedPcmResult(
+    val pcm16: ShortArray,
+    val sampleRate: Int,
+    val durationMs: Long,
+)
+
 /**
  * Motore vocale offline dedicato a Kokoro Multi-Lang su Sherpa-ONNX.
  * Utilizza una coda con priorità e cancellazione immediata tramite `generateWithCallback`
@@ -92,10 +98,62 @@ class KokoroTtsSynthesizer @Inject constructor(
         trailingSilenceMs: Long,
         outputFile: File,
         highPriority: Boolean = false,
-    ): SynthesizedChunkResult {
+    ): SynthesizedChunkResult = enqueueSynthesis(
+        text = text,
+        voice = voice,
+        speechRate = speechRate,
+        highPriority = highPriority,
+    ) { samples, sampleRate ->
+        WavEncoder.writePcm16Wav(
+            samples = samples,
+            sampleRate = sampleRate,
+            trailingSilenceMs = trailingSilenceMs,
+            outputFile = outputFile,
+        )
+        val totalSamples = samples.size + ((sampleRate * trailingSilenceMs) / 1000L)
+        val durationMs = ((totalSamples * 1000L) / sampleRate).coerceAtLeast(1L)
+        SynthesizedChunkResult(
+            wavFile = outputFile,
+            sampleRate = sampleRate,
+            durationMs = durationMs,
+        )
+    }
+
+    suspend fun synthesizeToPcm(
+        text: String,
+        voice: ItalianVoice,
+        speechRate: Float,
+        trailingSilenceMs: Long,
+        highPriority: Boolean = false,
+    ): SynthesizedPcmResult = enqueueSynthesis(
+        text = text,
+        voice = voice,
+        speechRate = speechRate,
+        highPriority = highPriority,
+    ) { samples, sampleRate ->
+        val pcm16 = WavEncoder.encodePcm16(
+            samples = samples,
+            sampleRate = sampleRate,
+            trailingSilenceMs = trailingSilenceMs,
+        )
+        val durationMs = ((pcm16.size.toLong() * 1000L) / sampleRate).coerceAtLeast(1L)
+        SynthesizedPcmResult(
+            pcm16 = pcm16,
+            sampleRate = sampleRate,
+            durationMs = durationMs,
+        )
+    }
+
+    private suspend fun <T> enqueueSynthesis(
+        text: String,
+        voice: ItalianVoice,
+        speechRate: Float,
+        highPriority: Boolean,
+        transform: (samples: FloatArray, sampleRate: Int) -> T,
+    ): T {
         val coroutineCtx = currentCoroutineContext()
         val capturedUrgentEpoch = urgentEpoch.get()
-        val deferred = CompletableDeferred<SynthesizedChunkResult>()
+        val deferred = CompletableDeferred<T>()
 
         val task = QueuedTask(
             priority = if (highPriority) PRIORITY_HIGH else PRIORITY_LOW,
@@ -108,7 +166,6 @@ class KokoroTtsSynthesizer @Inject constructor(
 
             runCatching {
                 val engine = ensureEngineInitialized()
-                // Cadenza narrativa leggermente misurata (0.94x base) per prosodia più espressiva e drammatica
                 val effectiveSpeed = (speechRate.coerceIn(0.75f, 2.0f) * NATURAL_CADENCE_FACTOR)
                     .coerceIn(0.70f, 2.0f)
 
@@ -123,20 +180,7 @@ class KokoroTtsSynthesizer @Inject constructor(
                 }
 
                 val sampleRate = audio.sampleRate.takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE_HZ
-                WavEncoder.writePcm16Wav(
-                    samples = audio.samples,
-                    sampleRate = sampleRate,
-                    trailingSilenceMs = trailingSilenceMs,
-                    outputFile = outputFile,
-                )
-
-                val totalSamples = audio.samples.size + ((sampleRate * trailingSilenceMs) / 1000L)
-                val durationMs = ((totalSamples * 1000L) / sampleRate).coerceAtLeast(1L)
-                SynthesizedChunkResult(
-                    wavFile = outputFile,
-                    sampleRate = sampleRate,
-                    durationMs = durationMs,
-                )
+                transform(audio.samples, sampleRate)
             }.fold(
                 onSuccess = { deferred.complete(it) },
                 onFailure = { deferred.completeExceptionally(it) },

@@ -28,12 +28,15 @@ import com.arwen.core.tts.ProsodicPauseConfig
 import com.arwen.core.tts.ProsodicSentenceChunker
 import com.arwen.core.tts.ProsodicTextBlock
 import com.arwen.core.tts.SpeechChunk
+import com.arwen.core.tts.SynthesizedPcmResult
+import com.arwen.core.tts.WavEncoder
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -82,6 +85,7 @@ data class AudiobookPlayerState(
     val currentDurationMs: Long = 0L,
     val activeVoice: ItalianVoice = ItalianVoice.SARA,
     val dualVoiceEnabled: Boolean = false,
+    val pcmStreamingEnabled: Boolean = false,
     val speechRate: Float = 1.0f,
     val autoScrollEnabled: Boolean = true,
     val readerTheme: ReaderTheme = ReaderTheme.SYSTEM,
@@ -165,7 +169,57 @@ class AudiobookPlayerController @Inject constructor(
     private var queuedSentenceIndices: MutableList<Int> = mutableListOf()
     private var currentChapterRawBlocks: List<ExtractedBlock> = emptyList()
     private var currentPauseConfig: ProsodicPauseConfig = ProsodicPauseConfig()
+    private var currentPcmStreamingEnabled: Boolean = false
     private var generationEpoch: Long = 0L
+    private var lastPcmPersistEpochMs: Long = 0L
+
+    private val pcmStreamPlayer = PcmStreamPlayer(
+        context = context,
+        scope = scope,
+        onSentenceTransition = { sentenceIndex, durationMs ->
+            val current = _state.value
+            if (sentenceIndex != current.currentSentenceIndex && sentenceIndex in current.sentences.indices) {
+                _state.update {
+                    it.copy(
+                        currentSentenceIndex = sentenceIndex,
+                        currentPositionMs = 0L,
+                        currentDurationMs = durationMs,
+                    )
+                }
+                scope.launch { persistCurrentProgress() }
+            }
+        },
+        onProgressUpdate = { sentenceIndex, positionMs, durationMs ->
+            val current = _state.value
+            if (current.pcmStreamingEnabled && !current.isSynthesizing) {
+                _state.update {
+                    it.copy(
+                        currentSentenceIndex = sentenceIndex.coerceIn(0, (it.sentences.size - 1).coerceAtLeast(0)),
+                        currentPositionMs = positionMs,
+                        currentDurationMs = durationMs,
+                    )
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastPcmPersistEpochMs >= AUTO_SAVE_INTERVAL_MS) {
+                    lastPcmPersistEpochMs = now
+                    scope.launch { persistCurrentProgress() }
+                }
+            }
+        },
+        onStreamEnded = {
+            handlePcmStreamEnded()
+        },
+        onPausedBySystem = {
+            lastPausedAtEpochMs = System.currentTimeMillis()
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    currentPositionMs = pcmStreamPlayerCurrentPos(),
+                )
+            }
+            scope.launch { persistCurrentProgress() }
+        },
+    )
 
     init {
         scope.launch {
@@ -182,12 +236,16 @@ class AudiobookPlayerController @Inject constructor(
                 val pauseConfigChanged = newPauseConfig != currentPauseConfig
                 currentPauseConfig = newPauseConfig
 
+                val pcmModeChanged = prefs.pcmStreamingEnabled != currentPcmStreamingEnabled
+                currentPcmStreamingEnabled = prefs.pcmStreamingEnabled
+
                 val newVoice = ItalianVoice.fromId(prefs.voiceId)
                 val oldState = _state.value
                 _state.update {
                     it.copy(
                         activeVoice = newVoice,
                         dualVoiceEnabled = prefs.dualVoiceEnabled,
+                        pcmStreamingEnabled = prefs.pcmStreamingEnabled,
                         speechRate = prefs.speechRate,
                         autoScrollEnabled = prefs.autoScrollEnabled,
                         readerTheme = prefs.readerTheme,
@@ -197,15 +255,31 @@ class AudiobookPlayerController @Inject constructor(
                     )
                 }
 
-                if (pauseConfigChanged && currentChapterRawBlocks.isNotEmpty()) {
+                if ((pauseConfigChanged || pcmModeChanged) && currentChapterRawBlocks.isNotEmpty()) {
                     val rebuilt = buildReaderSentences(
                         blocks = currentChapterRawBlocks,
                         splitDialogues = prefs.dualVoiceEnabled,
                         pauseConfig = newPauseConfig,
+                        preferLargerChunks = !prefs.pcmStreamingEnabled,
                     )
                     val clampedIdx = oldState.currentSentenceIndex
                         .coerceIn(0, (rebuilt.size - 1).coerceAtLeast(0))
                     _state.update { it.copy(sentences = rebuilt, currentSentenceIndex = clampedIdx) }
+
+                    if (pcmModeChanged) {
+                        val wasPlaying = oldState.isPlaying
+                        ++generationEpoch
+                        prefetchJob?.cancel()
+                        pcmStreamPlayer.stop()
+                        mediaController?.pause()
+                        if (wasPlaying && rebuilt.isNotEmpty()) {
+                            prepareAndStartSentence(
+                                sentenceIndex = clampedIdx,
+                                seekPositionMs = 0L,
+                                autoPlay = true,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -326,8 +400,17 @@ class AudiobookPlayerController @Inject constructor(
                 activeNavigationJob?.cancel()
                 prefetchJob?.cancel()
                 ++generationEpoch
+                pcmStreamPlayer.stop()
                 mediaController?.pause()
                 _state.update { it.copy(isSynthesizing = false, isPlaying = false) }
+                return@launch
+            }
+            if (_state.value.pcmStreamingEnabled) {
+                if (pcmStreamPlayer.isPlaying) {
+                    pausePcmInternal()
+                } else {
+                    resumeOrStartPcmPlayback()
+                }
                 return@launch
             }
             val controller = ensureMediaController()
@@ -341,9 +424,17 @@ class AudiobookPlayerController @Inject constructor(
 
     fun persistProgressNow() {
         scope.launch {
-            mediaController?.let { controller ->
-                _state.update {
-                    it.copy(currentPositionMs = controller.currentPosition.coerceAtLeast(0L))
+            if (_state.value.pcmStreamingEnabled) {
+                if (pcmStreamPlayer.hasActiveStream) {
+                    _state.update {
+                        it.copy(currentPositionMs = pcmStreamPlayer.currentPositionMs().coerceAtLeast(0L))
+                    }
+                }
+            } else {
+                mediaController?.let { controller ->
+                    _state.update {
+                        it.copy(currentPositionMs = controller.currentPosition.coerceAtLeast(0L))
+                    }
                 }
             }
             persistCurrentProgress()
@@ -401,8 +492,12 @@ class AudiobookPlayerController @Inject constructor(
             _state.update { it.copy(speechRate = clamped) }
             preferencesRepository.setSpeechRate(clamped)
 
-            val controller = ensureMediaController()
-            applyPlaybackSpeed(controller, clamped)
+            if (_state.value.pcmStreamingEnabled) {
+                pcmStreamPlayer.setPlaybackSpeed(playbackSpeedRatio(clamped))
+            } else {
+                val controller = ensureMediaController()
+                applyPlaybackSpeed(controller, clamped)
+            }
 
             // Se il bucket Kokoro non cambia (es. 1.30x -> 1.50x -> 1.75x -> 2.00x), nessuna ri-sintesi!
             if (oldBucket != newBucket && _state.value.sentences.isNotEmpty()) {
@@ -462,7 +557,11 @@ class AudiobookPlayerController @Inject constructor(
                 _state.update { it.copy(sleepTimerRemainingMs = remainingMs) }
             }
             if (isActive) {
-                mediaController?.let { pauseInternal(it) }
+                if (_state.value.pcmStreamingEnabled) {
+                    pausePcmInternal()
+                } else {
+                    mediaController?.let { pauseInternal(it) }
+                }
                 _state.update {
                     it.copy(
                         sleepTimerOption = SleepTimerOption.OFF,
@@ -624,10 +723,11 @@ class AudiobookPlayerController @Inject constructor(
         val chapter = current.flatChapters.getOrNull(chapterIndex) ?: return
         val nextChapter = current.flatChapters.getOrNull(chapterIndex + 1)
 
-        ++generationEpoch
+        val currentEpoch = ++generationEpoch
         prefetchJob?.cancel()
         pregenerateJob?.cancel()
         synthesizer.preemptLowPriorityTasks()
+        pcmStreamPlayer.stop()
         mediaController?.pause()
         progressTickJob?.cancel()
 
@@ -685,6 +785,12 @@ class AudiobookPlayerController @Inject constructor(
             )
         } else {
             persistCurrentProgress()
+            if (readerSentences.isNotEmpty() && !_state.value.pcmStreamingEnabled) {
+                launchChapterOpenWarmupPrefetch(
+                    startSentenceIndex = clampedSentenceIndex,
+                    epoch = currentEpoch,
+                )
+            }
         }
     }
 
@@ -692,6 +798,7 @@ class AudiobookPlayerController @Inject constructor(
         blocks: List<ExtractedBlock>,
         splitDialogues: Boolean,
         pauseConfig: ProsodicPauseConfig = currentPauseConfig,
+        preferLargerChunks: Boolean = !_state.value.pcmStreamingEnabled,
     ): List<ReaderSentence> {
         if (blocks.isEmpty()) return emptyList()
         val prosodicBlocks = mutableListOf<ProsodicTextBlock>()
@@ -727,7 +834,11 @@ class AudiobookPlayerController @Inject constructor(
             }
         }
 
-        val chunks: List<SpeechChunk> = ProsodicSentenceChunker.chunk(prosodicBlocks, pauseConfig)
+        val chunks: List<SpeechChunk> = ProsodicSentenceChunker.chunk(
+            blocks = prosodicBlocks,
+            pauseConfig = pauseConfig,
+            preferLargerChunks = preferLargerChunks,
+        )
         return chunks.map { chunk ->
             val rawBlockIdx = sourceIndices.getOrElse(chunk.sourceBlockIndex) { 0 }
             val sourceBlock = blocks.getOrNull(rawBlockIdx)
@@ -788,6 +899,59 @@ class AudiobookPlayerController @Inject constructor(
         persistCurrentProgress()
     }
 
+    private suspend fun resumeOrStartPcmPlayback() {
+        val current = _state.value
+        if (current.sentences.isEmpty()) return
+
+        val pausedAt = lastPausedAtEpochMs
+        val shouldSmartRewind = pausedAt != null &&
+            (System.currentTimeMillis() - pausedAt) > SMART_REWIND_THRESHOLD_MS
+
+        if (!pcmStreamPlayer.hasActiveStream) {
+            val targetPos = if (shouldSmartRewind) {
+                (current.currentPositionMs - SMART_REWIND_MS).coerceAtLeast(0L)
+            } else {
+                current.currentPositionMs
+            }
+            prepareAndStartSentence(
+                sentenceIndex = current.currentSentenceIndex,
+                seekPositionMs = targetPos,
+                autoPlay = true,
+            )
+            return
+        }
+
+        if (shouldSmartRewind) {
+            val rewound = (pcmStreamPlayer.currentPositionMs() - SMART_REWIND_MS).coerceAtLeast(0L)
+            prepareAndStartSentence(
+                sentenceIndex = current.currentSentenceIndex,
+                seekPositionMs = rewound,
+                autoPlay = true,
+            )
+            return
+        }
+
+        pcmStreamPlayer.setPlaybackSpeed(playbackSpeedRatio(current.speechRate))
+        lastPausedAtEpochMs = null
+        pcmStreamPlayer.resume()
+        _state.update { it.copy(isPlaying = true) }
+    }
+
+    private suspend fun pausePcmInternal() {
+        pcmStreamPlayer.pause()
+        lastPausedAtEpochMs = System.currentTimeMillis()
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                currentPositionMs = pcmStreamPlayerCurrentPos(),
+            )
+        }
+        persistCurrentProgress()
+    }
+
+    private fun pcmStreamPlayerCurrentPos(): Long =
+        if (pcmStreamPlayer.hasActiveStream) pcmStreamPlayer.currentPositionMs().coerceAtLeast(0L) else 0L
+
     private suspend fun prepareAndStartSentence(
         sentenceIndex: Int,
         seekPositionMs: Long,
@@ -801,9 +965,8 @@ class AudiobookPlayerController @Inject constructor(
         val book = stateSnapshot.book ?: return
         val sentence = stateSnapshot.sentences.getOrNull(sentenceIndex) ?: return
 
-        val controller = ensureMediaController()
-        // Metti in pausa la riproduzione precedente senza resettare la sessione in IDLE
-        controller.pause()
+        pcmStreamPlayer.stop()
+        mediaController?.pause()
         progressTickJob?.cancel()
         queueMutex.withLock {
             queuedSentenceIndices.clear()
@@ -826,6 +989,72 @@ class AudiobookPlayerController @Inject constructor(
             dualVoiceEnabled = stateSnapshot.dualVoiceEnabled,
         )
 
+        if (stateSnapshot.pcmStreamingEnabled) {
+            val pcmResult = runCatching {
+                synthesizeSentenceToPcm(
+                    book = book,
+                    chapterIndex = stateSnapshot.currentChapterIndex,
+                    sentence = sentence,
+                    voice = voice,
+                    kokoroSpeed = kokoroSpeed,
+                    highPriority = true,
+                )
+            }.getOrElse { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    if (currentEpoch == generationEpoch) {
+                        _state.update { it.copy(isSynthesizing = false, isPlaying = false) }
+                    }
+                    return
+                }
+                if (currentEpoch == generationEpoch) {
+                    _state.update {
+                        it.copy(
+                            isSynthesizing = false,
+                            isPlaying = false,
+                            errorMessage = err.message ?: "Errore durante la sintesi vocale Kokoro",
+                        )
+                    }
+                }
+                return
+            }
+
+            if (currentEpoch != generationEpoch) return
+
+            val safeSeekMs = seekPositionMs.coerceIn(0L, pcmResult.durationMs)
+            val startOffsetSamples = ((safeSeekMs * pcmResult.sampleRate) / 1000L).toInt()
+            val channel = pcmStreamPlayer.startStream(
+                firstPacket = PcmChunkPacket(
+                    sentenceIndex = sentenceIndex,
+                    pcm16 = pcmResult.pcm16,
+                    sampleRate = pcmResult.sampleRate,
+                    durationMs = pcmResult.durationMs,
+                    startOffsetSamples = startOffsetSamples,
+                ),
+                speedRatio = playbackSpeedRatio(stateSnapshot.speechRate),
+                autoPlay = autoPlay,
+            )
+            if (autoPlay) {
+                lastPausedAtEpochMs = null
+            }
+
+            _state.update {
+                it.copy(
+                    isSynthesizing = false,
+                    isPlaying = autoPlay,
+                    currentPositionMs = safeSeekMs,
+                    currentDurationMs = pcmResult.durationMs,
+                )
+            }
+            persistCurrentProgress()
+            launchPcmStreamProducer(
+                startSentenceIndex = sentenceIndex,
+                epoch = currentEpoch,
+                channel = channel,
+            )
+            return
+        }
+
+        val controller = ensureMediaController()
         val wavFile = runCatching {
             synthesizeSentenceIfNeeded(
                 book = book,
@@ -888,6 +1117,121 @@ class AudiobookPlayerController @Inject constructor(
 
         persistCurrentProgress()
         launchSlidingWindowPrefetch(startSentenceIndex = sentenceIndex, epoch = currentEpoch)
+    }
+
+    private fun launchPcmStreamProducer(
+        startSentenceIndex: Int,
+        epoch: Long,
+        channel: Channel<PcmChunkPacket>,
+    ) {
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch {
+            try {
+                val snapshot = _state.value
+                val book = snapshot.book ?: return@launch
+                val kokoroSpeed = kokoroSpeedBucket(snapshot.speechRate)
+
+                for (nextIndex in (startSentenceIndex + 1) until snapshot.sentences.size) {
+                    if (!isActive || epoch != generationEpoch) break
+                    val nextSentence = snapshot.sentences[nextIndex]
+                    val voice = resolveVoiceForSentence(
+                        sentence = nextSentence,
+                        narratorVoice = snapshot.activeVoice,
+                        dualVoiceEnabled = snapshot.dualVoiceEnabled,
+                    )
+
+                    val pcmResult = runCatching {
+                        synthesizeSentenceToPcm(
+                            book = book,
+                            chapterIndex = snapshot.currentChapterIndex,
+                            sentence = nextSentence,
+                            voice = voice,
+                            kokoroSpeed = kokoroSpeed,
+                            highPriority = false,
+                        )
+                    }.getOrNull() ?: continue
+
+                    if (!isActive || epoch != generationEpoch) break
+                    channel.send(
+                        PcmChunkPacket(
+                            sentenceIndex = nextIndex,
+                            pcm16 = pcmResult.pcm16,
+                            sampleRate = pcmResult.sampleRate,
+                            durationMs = pcmResult.durationMs,
+                        ),
+                    )
+                }
+            } finally {
+                channel.close()
+            }
+        }
+    }
+
+    private fun launchChapterOpenWarmupPrefetch(startSentenceIndex: Int, epoch: Long) {
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch {
+            val snapshot = _state.value
+            val book = snapshot.book ?: return@launch
+            val kokoroSpeed = kokoroSpeedBucket(snapshot.speechRate)
+
+            for (offset in 0 until PREFETCH_WINDOW_SIZE) {
+                if (!isActive || epoch != generationEpoch) return@launch
+                val targetIndex = startSentenceIndex + offset
+                val targetSentence = snapshot.sentences.getOrNull(targetIndex) ?: break
+                val voice = resolveVoiceForSentence(
+                    sentence = targetSentence,
+                    narratorVoice = snapshot.activeVoice,
+                    dualVoiceEnabled = snapshot.dualVoiceEnabled,
+                )
+                runCatching {
+                    synthesizeSentenceIfNeeded(
+                        book = book,
+                        chapterIndex = snapshot.currentChapterIndex,
+                        sentence = targetSentence,
+                        voice = voice,
+                        kokoroSpeed = kokoroSpeed,
+                        persistent = false,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun synthesizeSentenceToPcm(
+        book: BookEntity,
+        chapterIndex: Int,
+        sentence: ReaderSentence,
+        voice: ItalianVoice,
+        kokoroSpeed: Float,
+        highPriority: Boolean = false,
+    ): SynthesizedPcmResult {
+        audioCache.getIfCached(
+            bookId = book.id,
+            chapterIndex = chapterIndex,
+            sentenceIndex = sentence.index,
+            voiceId = voice.id,
+            kokoroSpeed = kokoroSpeed,
+            pauseAfterMs = sentence.pauseAfterMs,
+        )?.let { cachedWav ->
+            val decoded = withContext(Dispatchers.IO) { WavEncoder.readPcm16FromWav(cachedWav) }
+            if (decoded != null) {
+                val (shorts, sampleRate) = decoded
+                val durationMs = ((shorts.size.toLong() * 1000L) / sampleRate).coerceAtLeast(1L)
+                return SynthesizedPcmResult(
+                    pcm16 = shorts,
+                    sampleRate = sampleRate,
+                    durationMs = durationMs,
+                )
+            }
+        }
+
+        return synthesizer.synthesizeToPcm(
+            text = sentence.text,
+            voice = voice,
+            speechRate = kokoroSpeed,
+            trailingSilenceMs = sentence.pauseAfterMs,
+            highPriority = highPriority,
+        )
     }
 
     private fun launchSlidingWindowPrefetch(startSentenceIndex: Int, epoch: Long) {
@@ -1000,10 +1344,13 @@ class AudiobookPlayerController @Inject constructor(
             else -> 1.25f
         }
 
-    private fun applyPlaybackSpeed(controller: MediaController, userRate: Float) {
+    private fun playbackSpeedRatio(userRate: Float): Float {
         val kokoroSpeed = kokoroSpeedBucket(userRate)
-        val ratio = (userRate / kokoroSpeed).coerceIn(0.6f, 2.0f)
-        controller.playbackParameters = PlaybackParameters(ratio, 1.0f)
+        return (userRate / kokoroSpeed).coerceIn(0.6f, 2.0f)
+    }
+
+    private fun applyPlaybackSpeed(controller: MediaController, userRate: Float) {
+        controller.playbackParameters = PlaybackParameters(playbackSpeedRatio(userRate), 1.0f)
     }
 
     private fun buildMediaItem(
@@ -1029,6 +1376,50 @@ class AudiobookPlayerController @Inject constructor(
     private fun seekRelativeMs(deltaMs: Long) {
         activeNavigationJob?.cancel()
         activeNavigationJob = scope.launch {
+            if (_state.value.pcmStreamingEnabled) {
+                val currentPos = if (pcmStreamPlayer.hasActiveStream) {
+                    pcmStreamPlayer.currentPositionMs().coerceAtLeast(0L)
+                } else {
+                    _state.value.currentPositionMs.coerceAtLeast(0L)
+                }
+                val currentDur = if (pcmStreamPlayer.hasActiveStream) {
+                    pcmStreamPlayer.currentDurationMs().coerceAtLeast(0L)
+                } else {
+                    _state.value.currentDurationMs.coerceAtLeast(0L)
+                }
+                val targetPos = currentPos + deltaMs
+                when {
+                    targetPos < 0L -> {
+                        val prevIdx = _state.value.currentSentenceIndex - 1
+                        if (prevIdx >= 0) {
+                            prepareAndStartSentence(prevIdx, seekPositionMs = 0L, autoPlay = _state.value.isPlaying)
+                        } else {
+                            prepareAndStartSentence(0, seekPositionMs = 0L, autoPlay = _state.value.isPlaying)
+                        }
+                    }
+                    currentDur > 0L && targetPos >= currentDur -> {
+                        val nextIdx = _state.value.currentSentenceIndex + 1
+                        if (nextIdx < _state.value.sentences.size) {
+                            prepareAndStartSentence(nextIdx, seekPositionMs = 0L, autoPlay = _state.value.isPlaying)
+                        } else {
+                            prepareAndStartSentence(
+                                _state.value.currentSentenceIndex,
+                                seekPositionMs = (currentDur - 200L).coerceAtLeast(0L),
+                                autoPlay = _state.value.isPlaying,
+                            )
+                        }
+                    }
+                    else -> {
+                        prepareAndStartSentence(
+                            _state.value.currentSentenceIndex,
+                            seekPositionMs = targetPos,
+                            autoPlay = _state.value.isPlaying,
+                        )
+                    }
+                }
+                return@launch
+            }
+
             val controller = ensureMediaController()
             val currentPos = controller.currentPosition.coerceAtLeast(0L)
             val currentDur = controller.duration.takeIf { it > 0L } ?: 0L
@@ -1139,6 +1530,31 @@ class AudiobookPlayerController @Inject constructor(
         )
     }
 
+    private fun handlePcmStreamEnded() {
+        val current = _state.value
+        if (current.sleepTimerOption == SleepTimerOption.END_OF_CHAPTER) {
+            pcmStreamPlayer.stop()
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    sleepTimerOption = SleepTimerOption.OFF,
+                    sleepTimerRemainingMs = null,
+                )
+            }
+            scope.launch { persistCurrentProgress() }
+            return
+        }
+
+        val nextChapterIdx = current.currentChapterIndex + 1
+        if (nextChapterIdx < current.flatChapters.size) {
+            selectChapter(nextChapterIdx, autoPlay = true)
+        } else {
+            pcmStreamPlayer.stop()
+            _state.update { it.copy(isPlaying = false) }
+            scope.launch { persistCurrentProgress() }
+        }
+    }
+
     private fun handleChapterEnded() {
         val current = _state.value
         val lastQueued = queuedSentenceIndices.lastOrNull() ?: current.currentSentenceIndex
@@ -1216,7 +1632,7 @@ class AudiobookPlayerController @Inject constructor(
     }
 
     companion object {
-        const val PREFETCH_WINDOW_SIZE = 4
+        const val PREFETCH_WINDOW_SIZE = 8
         const val AUTO_SAVE_INTERVAL_MS = 5_000L
         const val SMART_REWIND_THRESHOLD_MS = 5 * 60_000L
         const val SMART_REWIND_MS = 2_000L

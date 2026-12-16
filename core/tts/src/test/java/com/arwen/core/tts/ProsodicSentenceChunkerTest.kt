@@ -78,4 +78,30 @@ class ProsodicSentenceChunkerTest {
         assertThat(chunks[1].pauseAfterMs).isEqualTo(ProsodicSentenceChunker.PAUSE_ELLIPSIS_MS)
         assertThat(chunks[2].pauseAfterMs).isEqualTo(ProsodicSentenceChunker.PAUSE_PARAGRAPH_MS)
     }
+
+    @Test
+    fun `merges short sentences into larger blocks when preferLargerChunks is enabled`() {
+        val sentences = listOf(
+            "Il sole sorgeva dietro le montagne.",
+            "L'aria del mattino era fresca e limpida sopra la valle.",
+            "Un piccolo sentiero conduceva fino alla riva del fiume azzurro.",
+            "I pescatori preparavano le reti prima della partenza.",
+            "Qualche gabbiano volava alto nel cielo terso annunciando il vento.",
+            "Le onde leggere lambivano le chiglie di legno delle barche ormeggiate.",
+        ).joinToString(" ")
+
+        val standardChunks = ProsodicSentenceChunker.chunk(
+            blocks = listOf(ProsodicTextBlock(text = sentences, isHeading = false)),
+            preferLargerChunks = false,
+        )
+        val widerChunks = ProsodicSentenceChunker.chunk(
+            blocks = listOf(ProsodicTextBlock(text = sentences, isHeading = false)),
+            preferLargerChunks = true,
+        )
+
+        assertThat(widerChunks.size).isLessThan(standardChunks.size)
+        for (chunk in widerChunks) {
+            assertThat(chunk.text.length).isAtMost(ProsodicSentenceChunker.WIDE_MAX_CHUNK_CHARS)
+        }
+    }
 }

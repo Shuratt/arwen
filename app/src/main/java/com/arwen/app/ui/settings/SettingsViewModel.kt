@@ -43,6 +43,12 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun setPcmStreamingEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setPcmStreamingEnabled(enabled)
+        }
+    }
+
     fun updatePauseSettings(
         clauseMs: Long? = null,
         sentenceMs: Long? = null,

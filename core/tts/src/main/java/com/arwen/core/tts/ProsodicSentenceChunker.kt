@@ -36,6 +36,10 @@ object ProsodicSentenceChunker {
     const val MAX_CHUNK_CHARS = 320
     const val HARD_SENTENCE_SPLIT_CHARS = 420
 
+    const val WIDE_MIN_CHUNK_CHARS = 220
+    const val WIDE_MAX_CHUNK_CHARS = 420
+    const val WIDE_HARD_SENTENCE_SPLIT_CHARS = 460
+
     const val PAUSE_CLAUSE_MS = 120L
     const val PAUSE_SENTENCE_MS = 200L
     const val PAUSE_EXCLAMATION_QUESTION_MS = 280L
@@ -50,7 +54,12 @@ object ProsodicSentenceChunker {
     fun chunk(
         blocks: List<ProsodicTextBlock>,
         pauseConfig: ProsodicPauseConfig = ProsodicPauseConfig(),
+        preferLargerChunks: Boolean = false,
     ): List<SpeechChunk> {
+        val minChunkChars = if (preferLargerChunks) WIDE_MIN_CHUNK_CHARS else MIN_CHUNK_CHARS
+        val maxChunkChars = if (preferLargerChunks) WIDE_MAX_CHUNK_CHARS else MAX_CHUNK_CHARS
+        val hardSplitChars = if (preferLargerChunks) WIDE_HARD_SENTENCE_SPLIT_CHARS else HARD_SENTENCE_SPLIT_CHARS
+
         val result = mutableListOf<SpeechChunk>()
         var globalIndex = 0
 
@@ -75,8 +84,8 @@ object ProsodicSentenceChunker {
                 .filter { it.isNotEmpty() }
 
             paragraphs.forEach { paragraph ->
-                val sentences = splitIntoNaturalSentences(paragraph)
-                val grouped = groupSentencesIntoProsodicChunks(sentences)
+                val sentences = splitIntoNaturalSentences(paragraph, hardSplitChars, maxChunkChars)
+                val grouped = groupSentencesIntoProsodicChunks(sentences, minChunkChars, maxChunkChars)
                 grouped.forEachIndexed { chunkIdxInParagraph, chunkText ->
                     val isEndOfParagraph = chunkIdxInParagraph == grouped.lastIndex
                     val pauseMs = computeDynamicPause(
@@ -123,23 +132,30 @@ object ProsodicSentenceChunker {
         }
     }
 
-    private fun splitIntoNaturalSentences(paragraph: String): List<String> {
+    private fun splitIntoNaturalSentences(
+        paragraph: String,
+        hardSplitChars: Int,
+        maxChunkChars: Int,
+    ): List<String> {
         val rawSentences = SENTENCE_SPLIT_REGEX.split(paragraph)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
 
         val finalSentences = mutableListOf<String>()
         for (sentence in rawSentences) {
-            if (sentence.length <= HARD_SENTENCE_SPLIT_CHARS) {
+            if (sentence.length <= hardSplitChars) {
                 finalSentences += sentence
             } else {
-                finalSentences += splitLongSentenceAtClauseBoundary(sentence)
+                finalSentences += splitLongSentenceAtClauseBoundary(sentence, maxChunkChars)
             }
         }
         return finalSentences
     }
 
-    private fun splitLongSentenceAtClauseBoundary(sentence: String): List<String> {
+    private fun splitLongSentenceAtClauseBoundary(
+        sentence: String,
+        maxChunkChars: Int,
+    ): List<String> {
         val clauses = CLAUSE_SPLIT_REGEX.split(sentence)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -150,7 +166,7 @@ object ProsodicSentenceChunker {
         for (clause in clauses) {
             if (current.isEmpty()) {
                 current.append(clause)
-            } else if (current.length + 1 + clause.length <= MAX_CHUNK_CHARS) {
+            } else if (current.length + 1 + clause.length <= maxChunkChars) {
                 current.append(' ').append(clause)
             } else {
                 chunks += current.toString()
@@ -164,7 +180,11 @@ object ProsodicSentenceChunker {
         return chunks
     }
 
-    private fun groupSentencesIntoProsodicChunks(sentences: List<String>): List<String> {
+    private fun groupSentencesIntoProsodicChunks(
+        sentences: List<String>,
+        minChunkChars: Int,
+        maxChunkChars: Int,
+    ): List<String> {
         if (sentences.isEmpty()) return emptyList()
         val chunks = mutableListOf<String>()
         val current = StringBuilder()
@@ -177,9 +197,9 @@ object ProsodicSentenceChunker {
 
             val candidateLength = current.length + 1 + sentence.length
             val shouldFlushBeforeAdding =
-                current.length >= MIN_CHUNK_CHARS && candidateLength > MAX_CHUNK_CHARS
+                current.length >= minChunkChars && candidateLength > maxChunkChars
 
-            if (shouldFlushBeforeAdding || candidateLength > MAX_CHUNK_CHARS) {
+            if (shouldFlushBeforeAdding || candidateLength > maxChunkChars) {
                 chunks += current.toString()
                 current.clear()
                 current.append(sentence)
