@@ -20,6 +20,7 @@ import com.arwen.app.gate.DeviceCapabilityGate
 import com.arwen.app.gate.IncompatibleDeviceScreen
 import com.arwen.app.ui.library.LibraryScreen
 import com.arwen.app.ui.player.AudiobookPlayerScreen
+import com.arwen.app.ui.settings.SettingsScreen
 import com.arwen.app.ui.theme.ArwenTheme
 import com.arwen.core.player.AudiobookPlayerController
 import com.arwen.core.tts.KokoroTtsSynthesizer
@@ -78,6 +79,14 @@ class MainActivity : ComponentActivity() {
                             onOpenBook = { bookId ->
                                 navController.navigate("player/$bookId")
                             },
+                            onOpenSettings = {
+                                navController.navigate(ROUTE_SETTINGS)
+                            },
+                        )
+                    }
+                    composable(ROUTE_SETTINGS) {
+                        SettingsScreen(
+                            onBack = { navController.popBackStack() },
                         )
                     }
                     composable(
@@ -121,6 +130,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val ROUTE_LIBRARY = "library"
+        private const val ROUTE_SETTINGS = "settings"
         private const val ROUTE_PLAYER = "player/{bookId}"
     }
 }

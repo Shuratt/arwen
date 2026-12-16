@@ -24,6 +24,7 @@ import com.arwen.core.ebook.ExtractedBlock
 import com.arwen.core.tts.ItalianTextNormalizer
 import com.arwen.core.tts.ItalianVoice
 import com.arwen.core.tts.KokoroTtsSynthesizer
+import com.arwen.core.tts.ProsodicPauseConfig
 import com.arwen.core.tts.ProsodicSentenceChunker
 import com.arwen.core.tts.ProsodicTextBlock
 import com.arwen.core.tts.SpeechChunk
@@ -154,6 +155,7 @@ class AudiobookPlayerController @Inject constructor(
     private var mediaController: MediaController? = null
     private var controllerDeferred: CompletableDeferred<MediaController>? = null
 
+    private var activeNavigationJob: Job? = null
     private var prefetchJob: Job? = null
     private var pregenerateJob: Job? = null
     private var progressTickJob: Job? = null
@@ -162,22 +164,49 @@ class AudiobookPlayerController @Inject constructor(
     private var lastPausedAtEpochMs: Long? = null
     private var queuedSentenceIndices: MutableList<Int> = mutableListOf()
     private var currentChapterRawBlocks: List<ExtractedBlock> = emptyList()
+    private var currentPauseConfig: ProsodicPauseConfig = ProsodicPauseConfig()
     private var generationEpoch: Long = 0L
 
     init {
         scope.launch {
-            val prefs = preferencesRepository.preferences.first()
-            _state.update {
-                it.copy(
-                    activeVoice = ItalianVoice.fromId(prefs.voiceId),
-                    dualVoiceEnabled = prefs.dualVoiceEnabled,
-                    speechRate = prefs.speechRate,
-                    autoScrollEnabled = prefs.autoScrollEnabled,
-                    readerTheme = prefs.readerTheme,
-                    readerFontSizeSp = prefs.readerFontSizeSp,
-                    readerLineHeightMultiplier = prefs.readerLineHeightMultiplier,
-                    readerUseSerifFont = prefs.readerUseSerifFont,
+            preferencesRepository.preferences.collect { prefs ->
+                val newPauseConfig = ProsodicPauseConfig(
+                    clauseMs = prefs.pauseClauseMs,
+                    sentenceMs = prefs.pauseSentenceMs,
+                    exclamationQuestionMs = prefs.pauseExclamationQuestionMs,
+                    dialogueTurnMs = prefs.pauseDialogueTurnMs,
+                    ellipsisMs = prefs.pauseEllipsisMs,
+                    paragraphMs = prefs.pauseParagraphMs,
+                    chapterTitleMs = prefs.pauseChapterTitleMs,
                 )
+                val pauseConfigChanged = newPauseConfig != currentPauseConfig
+                currentPauseConfig = newPauseConfig
+
+                val newVoice = ItalianVoice.fromId(prefs.voiceId)
+                val oldState = _state.value
+                _state.update {
+                    it.copy(
+                        activeVoice = newVoice,
+                        dualVoiceEnabled = prefs.dualVoiceEnabled,
+                        speechRate = prefs.speechRate,
+                        autoScrollEnabled = prefs.autoScrollEnabled,
+                        readerTheme = prefs.readerTheme,
+                        readerFontSizeSp = prefs.readerFontSizeSp,
+                        readerLineHeightMultiplier = prefs.readerLineHeightMultiplier,
+                        readerUseSerifFont = prefs.readerUseSerifFont,
+                    )
+                }
+
+                if (pauseConfigChanged && currentChapterRawBlocks.isNotEmpty()) {
+                    val rebuilt = buildReaderSentences(
+                        blocks = currentChapterRawBlocks,
+                        splitDialogues = prefs.dualVoiceEnabled,
+                        pauseConfig = newPauseConfig,
+                    )
+                    val clampedIdx = oldState.currentSentenceIndex
+                        .coerceIn(0, (rebuilt.size - 1).coerceAtLeast(0))
+                    _state.update { it.copy(sentences = rebuilt, currentSentenceIndex = clampedIdx) }
+                }
             }
         }
         scope.launch {
@@ -251,7 +280,8 @@ class AudiobookPlayerController @Inject constructor(
     }
 
     fun selectChapter(chapterIndex: Int, autoPlay: Boolean = true) {
-        scope.launch {
+        activeNavigationJob?.cancel()
+        activeNavigationJob = scope.launch {
             loadChapterInternal(
                 chapterIndex = chapterIndex,
                 initialSentenceIndex = 0,
@@ -280,7 +310,8 @@ class AudiobookPlayerController @Inject constructor(
     fun playSentence(sentenceIndex: Int) {
         val current = _state.value
         if (sentenceIndex !in current.sentences.indices) return
-        scope.launch {
+        activeNavigationJob?.cancel()
+        activeNavigationJob = scope.launch {
             prepareAndStartSentence(
                 sentenceIndex = sentenceIndex,
                 seekPositionMs = 0L,
@@ -291,6 +322,14 @@ class AudiobookPlayerController @Inject constructor(
 
     fun togglePlayPause() {
         scope.launch {
+            if (_state.value.isSynthesizing) {
+                activeNavigationJob?.cancel()
+                prefetchJob?.cancel()
+                ++generationEpoch
+                mediaController?.pause()
+                _state.update { it.copy(isSynthesizing = false, isPlaying = false) }
+                return@launch
+            }
             val controller = ensureMediaController()
             if (controller.isPlaying) {
                 pauseInternal(controller)
@@ -454,6 +493,7 @@ class AudiobookPlayerController @Inject constructor(
                         sentenceIndex = sentence.index,
                         voiceId = voice.id,
                         kokoroSpeed = kokoroSpeed,
+                        pauseAfterMs = sentence.pauseAfterMs,
                         persistent = true,
                     )
                     if (!persistentTarget.isFile || persistentTarget.length() <= 44L) {
@@ -554,7 +594,8 @@ class AudiobookPlayerController @Inject constructor(
     }
 
     fun jumpToBookmark(bookmark: BookmarkEntity) {
-        scope.launch {
+        activeNavigationJob?.cancel()
+        activeNavigationJob = scope.launch {
             val current = _state.value
             val chapterIdx = current.flatChapters.indexOfFirst { it.href == bookmark.chapterHref }
             if (chapterIdx >= 0) {
@@ -583,10 +624,18 @@ class AudiobookPlayerController @Inject constructor(
         val chapter = current.flatChapters.getOrNull(chapterIndex) ?: return
         val nextChapter = current.flatChapters.getOrNull(chapterIndex + 1)
 
+        ++generationEpoch
+        prefetchJob?.cancel()
         pregenerateJob?.cancel()
+        synthesizer.preemptLowPriorityTasks()
+        mediaController?.pause()
+        progressTickJob?.cancel()
+
         _state.update {
             it.copy(
                 isLoadingBook = true,
+                isSynthesizing = false,
+                isPlaying = false,
                 currentChapterIndex = chapterIndex,
                 pregenerationProgress = null,
                 errorMessage = null,
@@ -642,6 +691,7 @@ class AudiobookPlayerController @Inject constructor(
     private fun buildReaderSentences(
         blocks: List<ExtractedBlock>,
         splitDialogues: Boolean,
+        pauseConfig: ProsodicPauseConfig = currentPauseConfig,
     ): List<ReaderSentence> {
         if (blocks.isEmpty()) return emptyList()
         val prosodicBlocks = mutableListOf<ProsodicTextBlock>()
@@ -677,7 +727,7 @@ class AudiobookPlayerController @Inject constructor(
             }
         }
 
-        val chunks: List<SpeechChunk> = ProsodicSentenceChunker.chunk(prosodicBlocks)
+        val chunks: List<SpeechChunk> = ProsodicSentenceChunker.chunk(prosodicBlocks, pauseConfig)
         return chunks.map { chunk ->
             val rawBlockIdx = sourceIndices.getOrElse(chunk.sourceBlockIndex) { 0 }
             val sourceBlock = blocks.getOrNull(rawBlockIdx)
@@ -752,11 +802,11 @@ class AudiobookPlayerController @Inject constructor(
         val sentence = stateSnapshot.sentences.getOrNull(sentenceIndex) ?: return
 
         val controller = ensureMediaController()
-        // Ferma immediatamente la riproduzione precedente per evitare race con STATE_ENDED
+        // Metti in pausa la riproduzione precedente senza resettare la sessione in IDLE
+        controller.pause()
+        progressTickJob?.cancel()
         queueMutex.withLock {
             queuedSentenceIndices.clear()
-            controller.stop()
-            controller.clearMediaItems()
         }
 
         _state.update {
@@ -764,7 +814,7 @@ class AudiobookPlayerController @Inject constructor(
                 currentSentenceIndex = sentenceIndex,
                 currentPositionMs = seekPositionMs.coerceAtLeast(0L),
                 isSynthesizing = true,
-                isPlaying = autoPlay,
+                isPlaying = false,
                 errorMessage = null,
             )
         }
@@ -787,6 +837,12 @@ class AudiobookPlayerController @Inject constructor(
                 highPriority = true,
             )
         }.getOrElse { err ->
+            if (err is kotlinx.coroutines.CancellationException) {
+                if (currentEpoch == generationEpoch) {
+                    _state.update { it.copy(isSynthesizing = false, isPlaying = false) }
+                }
+                return
+            }
             if (currentEpoch == generationEpoch) {
                 _state.update {
                     it.copy(
@@ -903,6 +959,7 @@ class AudiobookPlayerController @Inject constructor(
             sentenceIndex = sentence.index,
             voiceId = voice.id,
             kokoroSpeed = kokoroSpeed,
+            pauseAfterMs = sentence.pauseAfterMs,
         )?.let { return it }
 
         val targetFile = audioCache.fileFor(
@@ -911,6 +968,7 @@ class AudiobookPlayerController @Inject constructor(
             sentenceIndex = sentence.index,
             voiceId = voice.id,
             kokoroSpeed = kokoroSpeed,
+            pauseAfterMs = sentence.pauseAfterMs,
             persistent = persistent,
         )
 
@@ -969,7 +1027,8 @@ class AudiobookPlayerController @Inject constructor(
     }
 
     private fun seekRelativeMs(deltaMs: Long) {
-        scope.launch {
+        activeNavigationJob?.cancel()
+        activeNavigationJob = scope.launch {
             val controller = ensureMediaController()
             val currentPos = controller.currentPosition.coerceAtLeast(0L)
             val currentDur = controller.duration.takeIf { it > 0L } ?: 0L
@@ -1157,7 +1216,7 @@ class AudiobookPlayerController @Inject constructor(
     }
 
     companion object {
-        const val PREFETCH_WINDOW_SIZE = 3
+        const val PREFETCH_WINDOW_SIZE = 4
         const val AUTO_SAVE_INTERVAL_MS = 5_000L
         const val SMART_REWIND_THRESHOLD_MS = 5 * 60_000L
         const val SMART_REWIND_MS = 2_000L

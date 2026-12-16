@@ -6,7 +6,7 @@ import org.junit.Test
 class ProsodicSentenceChunkerTest {
 
     @Test
-    fun `assigns 1200ms pause after chapter heading`() {
+    fun `assigns chapter title pause after chapter heading`() {
         val chunks = ProsodicSentenceChunker.chunk(
             listOf(
                 ProsodicTextBlock(text = "Capitolo primo", isHeading = true),
@@ -38,9 +38,29 @@ class ProsodicSentenceChunkerTest {
             assertThat(chunk.text.length).isAtMost(ProsodicSentenceChunker.MAX_CHUNK_CHARS)
             assertThat(chunk.text.last()).isIn(listOf('.', '!', '?', '…'))
         }
-        // Solo l'ultimo chunk del paragrafo riceve 700ms; i precedenti ricevono 350ms
+        // Solo l'ultimo chunk del paragrafo riceve PAUSE_PARAGRAPH_MS; i precedenti ricevono PAUSE_SENTENCE_MS
         assertThat(chunks.first().pauseAfterMs).isEqualTo(ProsodicSentenceChunker.PAUSE_SENTENCE_MS)
         assertThat(chunks.last().pauseAfterMs).isEqualTo(ProsodicSentenceChunker.PAUSE_PARAGRAPH_MS)
+    }
+
+    @Test
+    fun `applies custom pause config when provided`() {
+        val custom = ProsodicPauseConfig(
+            sentenceMs = 90L,
+            paragraphMs = 150L,
+            chapterTitleMs = 450L,
+        )
+        val chunks = ProsodicSentenceChunker.chunk(
+            blocks = listOf(
+                ProsodicTextBlock(text = "Capitolo due", isHeading = true),
+                ProsodicTextBlock(text = "Una frase di prova molto breve ma completa.", isHeading = false),
+            ),
+            pauseConfig = custom,
+        )
+
+        assertThat(chunks).hasSize(2)
+        assertThat(chunks[0].pauseAfterMs).isEqualTo(450L)
+        assertThat(chunks[1].pauseAfterMs).isEqualTo(150L)
     }
 
     @Test

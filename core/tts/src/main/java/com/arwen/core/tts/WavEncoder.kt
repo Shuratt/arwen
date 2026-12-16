@@ -22,7 +22,8 @@ object WavEncoder {
     ) {
         outputFile.parentFile?.mkdirs()
 
-        val mastered = AudioMasteringProcessor.process(samples, sampleRate)
+        val trimmed = AudioMasteringProcessor.trimOuterSilence(samples, sampleRate)
+        val mastered = AudioMasteringProcessor.process(trimmed, sampleRate)
         val silenceSamples = ((sampleRate * trailingSilenceMs) / 1000L).toInt().coerceAtLeast(0)
         val totalSamples = mastered.size + silenceSamples
         val dataByteSize = totalSamples * 2 // 16-bit mono

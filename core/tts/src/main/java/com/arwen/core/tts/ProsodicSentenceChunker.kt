@@ -15,6 +15,16 @@ data class SpeechChunk(
     val sourceBlockIndex: Int,
 )
 
+data class ProsodicPauseConfig(
+    val clauseMs: Long = ProsodicSentenceChunker.PAUSE_CLAUSE_MS,
+    val sentenceMs: Long = ProsodicSentenceChunker.PAUSE_SENTENCE_MS,
+    val exclamationQuestionMs: Long = ProsodicSentenceChunker.PAUSE_EXCLAMATION_QUESTION_MS,
+    val dialogueTurnMs: Long = ProsodicSentenceChunker.PAUSE_DIALOGUE_TURN_MS,
+    val ellipsisMs: Long = ProsodicSentenceChunker.PAUSE_ELLIPSIS_MS,
+    val paragraphMs: Long = ProsodicSentenceChunker.PAUSE_PARAGRAPH_MS,
+    val chapterTitleMs: Long = ProsodicSentenceChunker.PAUSE_CHAPTER_TITLE_MS,
+)
+
 /**
  * Segmenta il testo normalizzato esclusivamente sui confini naturali di frase
  * (target 120–320 caratteri), senza mai spezzare sintagmi o parole a metà,
@@ -26,18 +36,21 @@ object ProsodicSentenceChunker {
     const val MAX_CHUNK_CHARS = 320
     const val HARD_SENTENCE_SPLIT_CHARS = 420
 
-    const val PAUSE_CLAUSE_MS = 220L
-    const val PAUSE_SENTENCE_MS = 350L
-    const val PAUSE_EXCLAMATION_QUESTION_MS = 480L
-    const val PAUSE_DIALOGUE_TURN_MS = 500L
-    const val PAUSE_ELLIPSIS_MS = 650L
-    const val PAUSE_PARAGRAPH_MS = 700L
-    const val PAUSE_CHAPTER_TITLE_MS = 1200L
+    const val PAUSE_CLAUSE_MS = 120L
+    const val PAUSE_SENTENCE_MS = 200L
+    const val PAUSE_EXCLAMATION_QUESTION_MS = 280L
+    const val PAUSE_DIALOGUE_TURN_MS = 300L
+    const val PAUSE_ELLIPSIS_MS = 420L
+    const val PAUSE_PARAGRAPH_MS = 300L
+    const val PAUSE_CHAPTER_TITLE_MS = 700L
 
     private val SENTENCE_SPLIT_REGEX = Regex("""(?<=[.!?…])\s+""")
     private val CLAUSE_SPLIT_REGEX = Regex("""(?<=[;:])\s+|(?<=,)\s+(?=[a-zàèéìòùA-ZÀÈÉÌÒÙ])""")
 
-    fun chunk(blocks: List<ProsodicTextBlock>): List<SpeechChunk> {
+    fun chunk(
+        blocks: List<ProsodicTextBlock>,
+        pauseConfig: ProsodicPauseConfig = ProsodicPauseConfig(),
+    ): List<SpeechChunk> {
         val result = mutableListOf<SpeechChunk>()
         var globalIndex = 0
 
@@ -49,7 +62,7 @@ object ProsodicSentenceChunker {
                 result += SpeechChunk(
                     index = globalIndex++,
                     text = ensureTerminalPunctuation(trimmedBlock),
-                    pauseAfterMs = PAUSE_CHAPTER_TITLE_MS,
+                    pauseAfterMs = pauseConfig.chapterTitleMs,
                     isHeading = true,
                     isDialogue = false,
                     sourceBlockIndex = blockIdx,
@@ -70,6 +83,7 @@ object ProsodicSentenceChunker {
                         chunkText = chunkText,
                         isEndOfParagraph = isEndOfParagraph,
                         isDialogue = block.isDialogue,
+                        pauseConfig = pauseConfig,
                     )
                     result += SpeechChunk(
                         index = globalIndex++,
@@ -90,21 +104,22 @@ object ProsodicSentenceChunker {
         chunkText: String,
         isEndOfParagraph: Boolean,
         isDialogue: Boolean,
+        pauseConfig: ProsodicPauseConfig,
     ): Long {
         val trimmed = chunkText.trimEnd()
         if (trimmed.endsWith("...") || trimmed.endsWith("…")) {
-            return if (isEndOfParagraph) maxOf(PAUSE_PARAGRAPH_MS, PAUSE_ELLIPSIS_MS) else PAUSE_ELLIPSIS_MS
+            return if (isEndOfParagraph) maxOf(pauseConfig.paragraphMs, pauseConfig.ellipsisMs) else pauseConfig.ellipsisMs
         }
         if (isEndOfParagraph) {
-            return PAUSE_PARAGRAPH_MS
+            return pauseConfig.paragraphMs
         }
         if (isDialogue) {
-            return PAUSE_DIALOGUE_TURN_MS
+            return pauseConfig.dialogueTurnMs
         }
         return when (trimmed.lastOrNull()) {
-            '?', '!' -> PAUSE_EXCLAMATION_QUESTION_MS
-            ',', ';', ':' -> PAUSE_CLAUSE_MS
-            else -> PAUSE_SENTENCE_MS
+            '?', '!' -> pauseConfig.exclamationQuestionMs
+            ',', ';', ':' -> pauseConfig.clauseMs
+            else -> pauseConfig.sentenceMs
         }
     }
 

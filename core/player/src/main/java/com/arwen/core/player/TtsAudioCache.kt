@@ -31,10 +31,11 @@ class TtsAudioCache @Inject constructor(
         sentenceIndex: Int,
         voiceId: String,
         kokoroSpeed: Float,
+        pauseAfterMs: Long,
         persistent: Boolean = false,
     ): File {
         val rateBucket = String.format(Locale.ROOT, "%.2f", kokoroSpeed)
-        val name = "${bookId}_c${chapterIndex}_s${sentenceIndex}_${voiceId}_r${rateBucket}_v2.wav"
+        val name = "${bookId}_c${chapterIndex}_s${sentenceIndex}_${voiceId}_r${rateBucket}_p${pauseAfterMs}_v3.wav"
         return if (persistent) {
             File(File(offlineChaptersDir, "${bookId}_c$chapterIndex").apply { mkdirs() }, name)
         } else {
@@ -48,12 +49,29 @@ class TtsAudioCache @Inject constructor(
         sentenceIndex: Int,
         voiceId: String,
         kokoroSpeed: Float,
+        pauseAfterMs: Long,
     ): File? = synchronized(lock) {
-        val persistentFile = fileFor(bookId, chapterIndex, sentenceIndex, voiceId, kokoroSpeed, persistent = true)
+        val persistentFile = fileFor(
+            bookId = bookId,
+            chapterIndex = chapterIndex,
+            sentenceIndex = sentenceIndex,
+            voiceId = voiceId,
+            kokoroSpeed = kokoroSpeed,
+            pauseAfterMs = pauseAfterMs,
+            persistent = true,
+        )
         if (persistentFile.isFile && persistentFile.length() > WAV_HEADER_BYTES) {
             return persistentFile
         }
-        val target = fileFor(bookId, chapterIndex, sentenceIndex, voiceId, kokoroSpeed, persistent = false)
+        val target = fileFor(
+            bookId = bookId,
+            chapterIndex = chapterIndex,
+            sentenceIndex = sentenceIndex,
+            voiceId = voiceId,
+            kokoroSpeed = kokoroSpeed,
+            pauseAfterMs = pauseAfterMs,
+            persistent = false,
+        )
         if (target.isFile && target.length() > WAV_HEADER_BYTES) {
             target.setLastModified(System.currentTimeMillis())
             target

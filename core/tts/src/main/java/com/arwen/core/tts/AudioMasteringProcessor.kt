@@ -84,6 +84,35 @@ object AudioMasteringProcessor {
         return next to sample
     }
 
+    /**
+     * Rimuove il silenzio morto iniziale/finale generato dal modello neurale
+     * mantenendo un margine naturale di [marginMs] millisecondi per evitare tagli netti.
+     */
+    fun trimOuterSilence(
+        samples: FloatArray,
+        sampleRate: Int,
+        marginMs: Int = 20,
+        threshold: Float = 0.004f,
+    ): FloatArray {
+        if (samples.isEmpty() || sampleRate <= 0) return samples
+        var firstActive = 0
+        while (firstActive < samples.size && abs(samples[firstActive]) <= threshold) {
+            firstActive++
+        }
+        if (firstActive >= samples.size) return samples
+
+        var lastActive = samples.lastIndex
+        while (lastActive > firstActive && abs(samples[lastActive]) <= threshold) {
+            lastActive--
+        }
+
+        val marginSamples = (sampleRate * marginMs) / 1000
+        val start = (firstActive - marginSamples).coerceAtLeast(0)
+        val end = (lastActive + 1 + marginSamples).coerceAtMost(samples.size)
+        if (start == 0 && end == samples.size) return samples
+        return samples.copyOfRange(start, end)
+    }
+
     private fun softLimit(x: Float): Float {
         val ax = abs(x)
         if (ax <= LIMITER_KNEE) return x

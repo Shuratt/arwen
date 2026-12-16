@@ -135,7 +135,7 @@ class BundledKokoroAssetManager @Inject constructor(
 
     private fun buildPaths(rootDir: File): KokoroModelPaths = KokoroModelPaths(
         rootDir = rootDir,
-        modelFile = File(rootDir, "model.onnx"),
+        modelFile = File(rootDir, "model.int8.onnx"),
         voicesFile = File(rootDir, "voices.bin"),
         tokensFile = File(rootDir, "tokens.txt"),
         espeakDataDir = File(rootDir, "espeak-ng-data"),
@@ -145,6 +145,6 @@ class BundledKokoroAssetManager @Inject constructor(
         const val ASSET_KOKORO_ROOT = "kokoro"
         const val KOKORO_DIR_NAME = "kokoro"
         const val VERSION_MARKER_FILE = ".kokoro_asset_version"
-        const val FALLBACK_ASSET_VERSION = "v1.0-fp32-it"
+        const val FALLBACK_ASSET_VERSION = "v1.0-int8-it"
     }
 }

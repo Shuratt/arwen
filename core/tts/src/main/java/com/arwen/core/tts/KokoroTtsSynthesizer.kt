@@ -112,23 +112,13 @@ class KokoroTtsSynthesizer @Inject constructor(
                 val effectiveSpeed = (speechRate.coerceIn(0.75f, 2.0f) * NATURAL_CADENCE_FACTOR)
                     .coerceIn(0.70f, 2.0f)
 
-                var aborted = false
-                val audio = engine.generateWithCallback(
+                val audio = engine.generate(
                     text = text,
                     sid = voice.speakerId,
                     speed = effectiveSpeed,
-                ) { _ ->
-                    val shouldAbort = !coroutineCtx.isActive ||
-                        (!highPriority && urgentEpoch.get() != capturedUrgentEpoch)
-                    if (shouldAbort) {
-                        aborted = true
-                        0 // Interrompe subito la sintesi C++
-                    } else {
-                        1
-                    }
-                }
+                )
 
-                if (aborted || (!highPriority && urgentEpoch.get() != capturedUrgentEpoch)) {
+                if (!coroutineCtx.isActive || (!highPriority && urgentEpoch.get() != capturedUrgentEpoch)) {
                     throw CancellationException("Sintesi prefetch annullata")
                 }
 
@@ -186,7 +176,7 @@ class KokoroTtsSynthesizer @Inject constructor(
         val ttsConfig = OfflineTtsConfig(
             model = modelConfig,
             maxNumSentences = 1,
-            silenceScale = 0.35f,
+            silenceScale = 0.25f,
         )
 
         return OfflineTts(assetManager = null, config = ttsConfig).also {
@@ -205,7 +195,7 @@ class KokoroTtsSynthesizer @Inject constructor(
 
     companion object {
         const val DEFAULT_SAMPLE_RATE_HZ = 24_000
-        private const val NATURAL_CADENCE_FACTOR = 0.94f
+        private const val NATURAL_CADENCE_FACTOR = 1.0f
         private const val PRIORITY_HIGH = 0
         private const val PRIORITY_LOW = 1
     }

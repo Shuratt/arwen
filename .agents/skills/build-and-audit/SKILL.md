@@ -17,7 +17,7 @@ description: Esegue unit test, compilazione APK debug e audit automatico su mani
 3. Verifiche obbligatorie che devono passare a zero errori:
    - Il merged `AndroidManifest.xml` (`app/build/intermediates/merged_manifest/debug/processDebugMainManifest/AndroidManifest.xml` o equivalente) **NON** contiene `android.permission.INTERNET`.
    - L'APK `app/build/outputs/apk/debug/app-debug.apk` contiene:
-     - `assets/kokoro/model.onnx`
+     - `assets/kokoro/model.int8.onnx`
      - `assets/kokoro/voices.bin`
      - `assets/kokoro/tokens.txt`
      - `assets/kokoro/espeak-ng-data/`

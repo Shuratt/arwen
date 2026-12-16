@@ -7,7 +7,7 @@
 - **`:app`**: UI Jetpack Compose Material 3, DI Hilt, `MainActivity` con gatekeeper bloccante all'avvio (`DeviceCapabilityGate` / `IncompatibleDeviceScreen`), `LibraryScreen` e `AudiobookPlayerScreen` con `ChaptersBottomSheet`.
 - **`:core:database`**: Persistenza locale Room (`BookEntity`, `ReadingProgressEntity`, `BookmarkEntity`) e preferenze DataStore (`PlayerPreferencesRepository`).
 - **`:core:ebook`**: Integrazione Readium Kotlin Toolkit `3.4.0` (`readium-shared`, `readium-streamer`, `readium-navigator`, `readium-adapter-pdfium`) per importazione SAF persistente, indice gerarchico (`tableOfContents`) ed estrazione ordinata di blocchi/paragrafi per capitolo.
-- **`:core:tts`**: Pipeline vocale offline italiana: `BundledKokoroAssetManager`, `ItalianTextNormalizer`, `ProsodicSentenceChunker`, `AudioMasteringProcessor` e `KokoroTtsSynthesizer` basato sui wrapper ufficiali Sherpa-ONNX e modello neurale FP32 `kokoro-multi-lang-v1_0` (massima fedeltà acustica con le voci italiane native `if_sara` e `im_nicola`).
+- **`:core:tts`**: Pipeline vocale offline italiana: `BundledKokoroAssetManager`, `ItalianTextNormalizer`, `ProsodicSentenceChunker`, `AudioMasteringProcessor` e `KokoroTtsSynthesizer` basato sui wrapper ufficiali Sherpa-ONNX e modello neurale INT8 `kokoro-int8-multi-lang-v1_0` (massima reattività on-device e voci italiane native `if_sara` e `im_nicola`).
 - **`:core:player`**: Riproduzione in background tramite Jetpack Media3 (`MediaSessionService` + `ExoPlayer`), Sliding-Window Pre-Fetcher (`N+1..N+3`) con cache LRU su disco, Sleep Timer e Smart Rewind.
 
 ## Vincoli Architetturali Non Negoziabili
