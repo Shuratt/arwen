@@ -77,8 +77,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -88,11 +90,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
 import com.arwen.core.database.preferences.ReaderTheme
 import com.arwen.core.player.ReaderSentence
 import com.arwen.core.player.SleepTimerOption
 import com.arwen.core.tts.ItalianVoice
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
 
 private data class ReaderPalette(
@@ -183,6 +187,7 @@ fun AudiobookPlayerScreen(
         CarModeScreen(
             bookTitle = state.book?.title ?: "",
             chapterTitle = state.currentChapter?.title ?: "",
+            coverPath = state.book?.coverPath,
             remainingFormatted = formatRemainingDuration(state.estimatedChapterRemainingMs),
             isPlaying = state.isPlaying,
             isSynthesizing = state.isSynthesizing,
@@ -515,6 +520,7 @@ private fun SynchronizedSentenceItem(
 private fun CarModeScreen(
     bookTitle: String,
     chapterTitle: String,
+    coverPath: String?,
     remainingFormatted: String,
     isPlaying: Boolean,
     isSynthesizing: Boolean,
@@ -526,19 +532,33 @@ private fun CarModeScreen(
     onAddBookmark: () -> Unit,
     onExitCarMode: () -> Unit,
 ) {
+    val coverFile = remember(coverPath) {
+        coverPath?.let { File(it) }?.takeIf { it.isFile }
+    }
     Surface(
         color = Color(0xFF0A0D12),
         contentColor = Color(0xFFF5F2EA),
         modifier = Modifier.fillMaxSize(),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .navigationBarsPadding()
-                .padding(24.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (coverFile != null) {
+                AsyncImage(
+                    model = coverFile,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(0.22f),
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .navigationBarsPadding()
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -695,6 +715,7 @@ private fun CarModeScreen(
                     Text("Cap. succ.", fontWeight = FontWeight.SemiBold)
                 }
             }
+        }
         }
     }
 }
