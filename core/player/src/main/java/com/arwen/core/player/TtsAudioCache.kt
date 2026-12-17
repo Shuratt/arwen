@@ -37,7 +37,7 @@ class TtsAudioCache @Inject constructor(
         val rateBucket = String.format(Locale.ROOT, "%.2f", kokoroSpeed)
         val name = "${bookId}_c${chapterIndex}_s${sentenceIndex}_${voiceId}_r${rateBucket}_p${pauseAfterMs}_v3.wav"
         return if (persistent) {
-            File(File(offlineChaptersDir, "${bookId}_c$chapterIndex").apply { mkdirs() }, name)
+            File(File(offlineChaptersDir, "${bookId}_c$chapterIndex"), name)
         } else {
             File(cacheDir, name)
         }
@@ -91,6 +91,15 @@ class TtsAudioCache @Inject constructor(
                 file.delete()
             }
         }
+    }
+
+    fun deleteBookCache(bookId: String) = synchronized(lock) {
+        cacheDir.listFiles()
+            ?.filter { it.isFile && it.name.startsWith("${bookId}_") }
+            ?.forEach { it.delete() }
+        offlineChaptersDir.listFiles()
+            ?.filter { it.isDirectory && it.name.startsWith("${bookId}_c") }
+            ?.forEach { it.deleteRecursively() }
     }
 
     fun clearAll() = synchronized(lock) {

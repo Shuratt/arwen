@@ -104,14 +104,13 @@ class KokoroTtsSynthesizer @Inject constructor(
         speechRate = speechRate,
         highPriority = highPriority,
     ) { samples, sampleRate ->
-        WavEncoder.writePcm16Wav(
+        val pcm16 = WavEncoder.writePcm16Wav(
             samples = samples,
             sampleRate = sampleRate,
             trailingSilenceMs = trailingSilenceMs,
             outputFile = outputFile,
         )
-        val totalSamples = samples.size + ((sampleRate * trailingSilenceMs) / 1000L)
-        val durationMs = ((totalSamples * 1000L) / sampleRate).coerceAtLeast(1L)
+        val durationMs = ((pcm16.size.toLong() * 1000L) / sampleRate).coerceAtLeast(1L)
         SynthesizedChunkResult(
             wavFile = outputFile,
             sampleRate = sampleRate,
@@ -169,11 +168,17 @@ class KokoroTtsSynthesizer @Inject constructor(
                 val effectiveSpeed = (speechRate.coerceIn(0.75f, 2.0f) * NATURAL_CADENCE_FACTOR)
                     .coerceIn(0.70f, 2.0f)
 
-                val audio = engine.generate(
+                val audio = engine.generateWithCallback(
                     text = text,
                     sid = voice.speakerId,
                     speed = effectiveSpeed,
-                )
+                ) { _ ->
+                    if (!coroutineCtx.isActive || (!highPriority && urgentEpoch.get() != capturedUrgentEpoch)) {
+                        0
+                    } else {
+                        1
+                    }
+                }
 
                 if (!coroutineCtx.isActive || (!highPriority && urgentEpoch.get() != capturedUrgentEpoch)) {
                     throw CancellationException("Sintesi prefetch annullata")

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -174,6 +175,7 @@ fun AudiobookPlayerScreen(
     LaunchedEffect(state.errorMessage) {
         val err = state.errorMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(err)
+        viewModel.dismissErrorMessage()
     }
 
     LaunchedEffect(state.actionMessage) {
@@ -199,6 +201,7 @@ fun AudiobookPlayerScreen(
                 viewModel.addBookmark("Modalità Guida")
                 coroutineScope.launch { snackbarHostState.showSnackbar("Segnalibro salvato") }
             },
+            snackbarHostState = snackbarHostState,
             onExitCarMode = { carModeEnabled = false },
         )
         return
@@ -529,6 +532,7 @@ private fun CarModeScreen(
     onSeekForward30: () -> Unit,
     onNextChapter: () -> Unit,
     onAddBookmark: () -> Unit,
+    snackbarHostState: SnackbarHostState,
     onExitCarMode: () -> Unit,
 ) {
     val coverFile = remember(coverPath) {
@@ -552,6 +556,7 @@ private fun CarModeScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .statusBarsPadding()
                     .navigationBarsPadding()
                     .padding(24.dp),
                 verticalArrangement = Arrangement.SpaceBetween,
@@ -714,6 +719,13 @@ private fun CarModeScreen(
                 }
             }
         }
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(16.dp),
+        )
         }
     }
 }

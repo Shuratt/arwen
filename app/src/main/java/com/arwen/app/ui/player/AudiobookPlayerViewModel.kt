@@ -83,6 +83,8 @@ class AudiobookPlayerViewModel @Inject constructor(
 
     fun dismissActionMessage() = playerController.dismissActionMessage()
 
+    fun dismissErrorMessage() = playerController.dismissErrorMessage()
+
     fun addBookmark(note: String = "") {
         viewModelScope.launch {
             playerController.addBookmark(note)

@@ -183,7 +183,7 @@ class PlayerPreferencesRepository @Inject constructor(
                 ?: PlayerPreferences.DEFAULT_PAUSE_PARAGRAPH_MS).coerceIn(0L, 1500L),
             pauseChapterTitleMs = (prefs[Keys.PAUSE_CHAPTER_TITLE_MS]
                 ?: PlayerPreferences.DEFAULT_PAUSE_CHAPTER_TITLE_MS).coerceIn(0L, 2000L),
-            activePresetId = prefs[Keys.ACTIVE_PRESET_ID],
+            activePresetId = if (prefs.asMap().isEmpty()) "builtin_fluid" else prefs[Keys.ACTIVE_PRESET_ID],
             customPresets = decodePresets(prefs[Keys.CUSTOM_PRESETS_JSON]),
             pcmStreamingEnabled = prefs[Keys.PCM_STREAMING_ENABLED] ?: false,
         )

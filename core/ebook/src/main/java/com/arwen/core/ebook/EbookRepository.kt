@@ -239,7 +239,7 @@ class EbookRepository @Inject constructor(
             } else {
                 // Fermati se siamo passati a un'altra risorsa spine rispetto al capitolo richiesto
                 if (elemBaseHref != targetBaseHref) {
-                    if (nextBaseHref == null || elemBaseHref == nextBaseHref || !isBetweenInReadingOrder(publication, targetBaseHref, elemBaseHref, nextBaseHref)) {
+                    if (nextBaseHref != null && (elemBaseHref == nextBaseHref || !isBetweenInReadingOrder(publication, targetBaseHref, elemBaseHref, nextBaseHref))) {
                         break
                     }
                 } else if (nextBaseHref == targetBaseHref && nextFragment != null && elemFragment == nextFragment) {

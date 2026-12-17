@@ -238,7 +238,7 @@ class PcmStreamPlayer(
                             continue
                         }
                         val count = minOf(WRITE_SLICE_SAMPLES, packet.pcm16.size - cursor)
-                        val written = track.write(packet.pcm16, cursor, count, AudioTrack.WRITE_BLOCKING)
+                        val written = track.write(packet.pcm16, cursor, count, AudioTrack.WRITE_NON_BLOCKING)
                         if (written < 0) {
                             break
                         }

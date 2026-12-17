@@ -8,6 +8,7 @@ import com.arwen.core.database.dao.ReadingProgressDao
 import com.arwen.core.database.entity.BookEntity
 import com.arwen.core.database.entity.ReadingProgressEntity
 import com.arwen.core.ebook.EbookRepository
+import com.arwen.core.player.AudiobookPlayerController
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -37,6 +38,7 @@ class LibraryViewModel @Inject constructor(
     private val bookDao: BookDao,
     private val readingProgressDao: ReadingProgressDao,
     private val ebookRepository: EbookRepository,
+    private val playerController: AudiobookPlayerController,
 ) : ViewModel() {
 
     private val isImporting = MutableStateFlow(false)
@@ -87,6 +89,8 @@ class LibraryViewModel @Inject constructor(
 
     fun deleteBook(bookId: String) {
         viewModelScope.launch {
+            val coverPath = bookDao.getBookById(bookId)?.coverPath
+            playerController.onBookDeleted(bookId, coverPath)
             bookDao.deleteById(bookId)
         }
     }

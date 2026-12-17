@@ -220,6 +220,7 @@ fun SettingsScreen(
                     Spacer(Modifier.height(12.dp))
                     HorizontalDivider()
                     Spacer(Modifier.height(12.dp))
+                    var sliderSpeechRate by remember(prefs.speechRate) { mutableStateOf(prefs.speechRate) }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -230,17 +231,19 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
-                            text = String.format(Locale.ROOT, "%.2fx", prefs.speechRate),
+                            text = String.format(Locale.ROOT, "%.2fx", sliderSpeechRate),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
                     Slider(
-                        value = prefs.speechRate,
+                        value = sliderSpeechRate,
                         onValueChange = { raw ->
-                            val snapped = ((raw * 20f).roundToLong() / 20f).coerceIn(0.75f, 2.0f)
-                            viewModel.setSpeechRate(snapped)
+                            sliderSpeechRate = ((raw * 20f).roundToLong() / 20f).coerceIn(0.75f, 2.0f)
+                        },
+                        onValueChangeFinished = {
+                            viewModel.setSpeechRate(sliderSpeechRate)
                         },
                         valueRange = 0.75f..2.0f,
                     )
@@ -384,6 +387,7 @@ private fun PauseSliderItem(
     stepMs: Long,
     onChange: (Long) -> Unit,
 ) {
+    var localValueMs by remember(valueMs) { mutableStateOf(valueMs) }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -397,17 +401,19 @@ private fun PauseSliderItem(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                text = "${valueMs} ms",
+                text = "${localValueMs} ms",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.SemiBold,
             )
         }
         Slider(
-            value = valueMs.toFloat(),
+            value = localValueMs.toFloat(),
             onValueChange = { raw ->
-                val snapped = (((raw / stepMs).roundToLong()) * stepMs).coerceIn(0L, maxMs)
-                onChange(snapped)
+                localValueMs = (((raw / stepMs).roundToLong()) * stepMs).coerceIn(0L, maxMs)
+            },
+            onValueChangeFinished = {
+                onChange(localValueMs)
             },
             valueRange = 0f..maxMs.toFloat(),
         )

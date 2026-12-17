@@ -43,6 +43,9 @@ class AudiobookPlaybackService : MediaLibraryService() {
     @Inject
     lateinit var autoBrowseRequestBus: AutoBrowseRequestBus
 
+    @Inject
+    lateinit var playerController: AudiobookPlayerController
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var mediaLibrarySession: MediaLibrarySession? = null
 
@@ -197,6 +200,9 @@ class AudiobookPlaybackService : MediaLibraryService() {
                 if (!bookId.isNullOrBlank()) {
                     autoBrowseRequestBus.emit(bookId, chapterIdx)
                 }
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0L),
+                )
             }
             return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
         }

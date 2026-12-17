@@ -299,7 +299,15 @@ class AudiobookPlayerController @Inject constructor(
     }
 
     suspend fun openBook(bookId: String) {
+        val current = _state.value
+        if (current.book?.id == bookId && current.sentences.isNotEmpty() && current.errorMessage == null) {
+            withContext(Dispatchers.IO) {
+                bookDao.updateLastOpened(bookId, System.currentTimeMillis())
+            }
+            return
+        }
         val book = withContext(Dispatchers.IO) { bookDao.getBookById(bookId) } ?: return
+        activeNavigationJob?.cancel()
         pregenerateJob?.cancel()
         _state.update {
             it.copy(
@@ -451,7 +459,8 @@ class AudiobookPlayerController @Inject constructor(
 
     fun setVoice(voice: ItalianVoice) {
         if (_state.value.activeVoice == voice) return
-        scope.launch {
+        activeNavigationJob?.cancel()
+        activeNavigationJob = scope.launch {
             val wasPlaying = _state.value.isPlaying
             val sentenceIndex = _state.value.currentSentenceIndex
             _state.update { it.copy(activeVoice = voice) }
@@ -488,7 +497,8 @@ class AudiobookPlayerController @Inject constructor(
         val oldBucket = kokoroSpeedBucket(oldRate)
         val newBucket = kokoroSpeedBucket(clamped)
 
-        scope.launch {
+        activeNavigationJob?.cancel()
+        activeNavigationJob = scope.launch {
             _state.update { it.copy(speechRate = clamped) }
             preferencesRepository.setSpeechRate(clamped)
 
@@ -582,10 +592,12 @@ class AudiobookPlayerController @Inject constructor(
         pregenerateJob = scope.launch {
             _state.update { it.copy(pregenerationProgress = 0f, actionMessage = null) }
             val kokoroSpeed = kokoroSpeedBucket(snapshot.speechRate)
+            var successCount = 0
+            var failedCount = 0
             sentences.forEachIndexed { idx, sentence ->
                 if (!isActive) return@launch
                 val voice = resolveVoiceForSentence(sentence, snapshot.activeVoice, snapshot.dualVoiceEnabled)
-                runCatching {
+                val res = runCatching {
                     val persistentTarget = audioCache.fileFor(
                         bookId = book.id,
                         chapterIndex = snapshot.currentChapterIndex,
@@ -605,14 +617,29 @@ class AudiobookPlayerController @Inject constructor(
                         )
                     }
                 }
+                if (res.isSuccess) {
+                    successCount++
+                } else {
+                    val err = res.exceptionOrNull()
+                    if (err is kotlinx.coroutines.CancellationException) {
+                        _state.update { it.copy(pregenerationProgress = null) }
+                        return@launch
+                    }
+                    failedCount++
+                }
                 _state.update {
                     it.copy(pregenerationProgress = (idx + 1).toFloat() / sentences.size.toFloat())
                 }
             }
+            val msg = if (failedCount == 0) {
+                "Capitolo preparato offline ($successCount frasi pronte)"
+            } else {
+                "Preparazione completata: $successCount riuscite, $failedCount non riuscite"
+            }
             _state.update {
                 it.copy(
                     pregenerationProgress = null,
-                    actionMessage = "Capitolo preparato offline (${sentences.size} frasi pronte)",
+                    actionMessage = msg,
                 )
             }
         }
@@ -633,27 +660,29 @@ class AudiobookPlayerController @Inject constructor(
 
         scope.launch {
             _state.update { it.copy(isExportingChapter = true, actionMessage = null) }
-            val kokoroSpeed = kokoroSpeedBucket(snapshot.speechRate)
-            val wavFiles = mutableListOf<File>()
+            val result = runCatching {
+                val kokoroSpeed = kokoroSpeedBucket(snapshot.speechRate)
+                val wavFiles = mutableListOf<File>()
 
-            for (sentence in sentences) {
-                val voice = resolveVoiceForSentence(sentence, snapshot.activeVoice, snapshot.dualVoiceEnabled)
-                val file = synthesizeSentenceIfNeeded(
-                    book = book,
-                    chapterIndex = snapshot.currentChapterIndex,
-                    sentence = sentence,
-                    voice = voice,
-                    kokoroSpeed = kokoroSpeed,
-                    persistent = true,
-                )
-                wavFiles += file
+                for (sentence in sentences) {
+                    val voice = resolveVoiceForSentence(sentence, snapshot.activeVoice, snapshot.dualVoiceEnabled)
+                    val file = synthesizeSentenceIfNeeded(
+                        book = book,
+                        chapterIndex = snapshot.currentChapterIndex,
+                        sentence = sentence,
+                        voice = voice,
+                        kokoroSpeed = kokoroSpeed,
+                        persistent = true,
+                    )
+                    wavFiles += file
+                }
+
+                chapterM4aExporter.exportChapterToM4a(
+                    bookTitle = book.title,
+                    chapterTitle = chapter.title,
+                    wavFiles = wavFiles,
+                ).getOrThrow()
             }
-
-            val result = chapterM4aExporter.exportChapterToM4a(
-                bookTitle = book.title,
-                chapterTitle = chapter.title,
-                wavFiles = wavFiles,
-            )
 
             _state.update {
                 it.copy(
@@ -669,6 +698,31 @@ class AudiobookPlayerController @Inject constructor(
 
     fun dismissActionMessage() {
         _state.update { it.copy(actionMessage = null) }
+    }
+
+    fun dismissErrorMessage() {
+        _state.update { it.copy(errorMessage = null) }
+    }
+
+    suspend fun onBookDeleted(bookId: String, coverPath: String?) {
+        if (_state.value.book?.id == bookId) {
+            ++generationEpoch
+            activeNavigationJob?.cancel()
+            prefetchJob?.cancel()
+            pregenerateJob?.cancel()
+            progressTickJob?.cancel()
+            sleepTimerJob?.cancel()
+            synthesizer.preemptLowPriorityTasks()
+            pcmStreamPlayer.stop()
+            mediaController?.stop()
+            mediaController?.clearMediaItems()
+            currentChapterRawBlocks = emptyList()
+            _state.update { AudiobookPlayerState() }
+        }
+        withContext(Dispatchers.IO) {
+            audioCache.deleteBookCache(bookId)
+            coverPath?.let { File(it).takeIf(File::isFile)?.delete() }
+        }
     }
 
     suspend fun addBookmark(note: String = "") {
@@ -1421,6 +1475,14 @@ class AudiobookPlayerController @Inject constructor(
             }
 
             val controller = ensureMediaController()
+            if (controller.mediaItemCount == 0) {
+                prepareAndStartSentence(
+                    _state.value.currentSentenceIndex,
+                    seekPositionMs = 0L,
+                    autoPlay = _state.value.isPlaying,
+                )
+                return@launch
+            }
             val currentPos = controller.currentPosition.coerceAtLeast(0L)
             val currentDur = controller.duration.takeIf { it > 0L } ?: 0L
             val targetPos = currentPos + deltaMs

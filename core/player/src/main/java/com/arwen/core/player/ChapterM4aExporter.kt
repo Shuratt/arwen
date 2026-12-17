@@ -131,7 +131,7 @@ class ChapterM4aExporter @Inject constructor(
                 return false
             }
 
-            openNextWav()
+            require(openNextWav()) { "Nessun file audio valido da esportare" }
 
             while (!sawOutputEos) {
                 if (!sawInputEos) {
@@ -142,7 +142,8 @@ class ChapterM4aExporter @Inject constructor(
 
                         var bytesRead = -1
                         while (currentStream != null) {
-                            val maxRead = minOf(pcmBuffer.size, inputBuffer.remaining())
+                            val maxRead = minOf(pcmBuffer.size, inputBuffer.remaining()) and 1.inv()
+                            if (maxRead <= 0) break
                             val read = currentStream!!.read(pcmBuffer, 0, maxRead)
                             if (read > 0) {
                                 bytesRead = read

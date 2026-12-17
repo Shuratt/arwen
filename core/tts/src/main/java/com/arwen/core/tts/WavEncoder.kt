@@ -76,8 +76,9 @@ object WavEncoder {
         sampleRate: Int,
         trailingSilenceMs: Long,
         outputFile: File,
-    ) {
+    ): ShortArray {
         outputFile.parentFile?.mkdirs()
+        val tempFile = File(outputFile.parentFile, "${outputFile.name}.${System.nanoTime()}.tmp")
 
         val pcm16 = encodePcm16(
             samples = samples,
@@ -88,36 +89,49 @@ object WavEncoder {
         val dataByteSize = totalSamples * 2 // 16-bit mono
         val riffChunkSize = 36 + dataByteSize
 
-        BufferedOutputStream(FileOutputStream(outputFile), 16 * 1024).use { out ->
-            val header = ByteBuffer.allocate(WAV_HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
-            header.put("RIFF".toByteArray(Charsets.US_ASCII))
-            header.putInt(riffChunkSize)
-            header.put("WAVE".toByteArray(Charsets.US_ASCII))
-            header.put("fmt ".toByteArray(Charsets.US_ASCII))
-            header.putInt(16) // Subchunk1Size (PCM)
-            header.putShort(1.toShort()) // AudioFormat = PCM
-            header.putShort(1.toShort()) // NumChannels = 1 (Mono)
-            header.putInt(sampleRate)
-            header.putInt(sampleRate * 2) // ByteRate
-            header.putShort(2.toShort()) // BlockAlign
-            header.putShort(16.toShort()) // BitsPerSample
-            header.put("data".toByteArray(Charsets.US_ASCII))
-            header.putInt(dataByteSize)
-            out.write(header.array())
+        try {
+            BufferedOutputStream(FileOutputStream(tempFile), 16 * 1024).use { out ->
+                val header = ByteBuffer.allocate(WAV_HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+                header.put("RIFF".toByteArray(Charsets.US_ASCII))
+                header.putInt(riffChunkSize)
+                header.put("WAVE".toByteArray(Charsets.US_ASCII))
+                header.put("fmt ".toByteArray(Charsets.US_ASCII))
+                header.putInt(16) // Subchunk1Size (PCM)
+                header.putShort(1.toShort()) // AudioFormat = PCM
+                header.putShort(1.toShort()) // NumChannels = 1 (Mono)
+                header.putInt(sampleRate)
+                header.putInt(sampleRate * 2) // ByteRate
+                header.putShort(2.toShort()) // BlockAlign
+                header.putShort(16.toShort()) // BitsPerSample
+                header.put("data".toByteArray(Charsets.US_ASCII))
+                header.putInt(dataByteSize)
+                out.write(header.array())
 
-            val pcmBuffer = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
-            for (sample in pcm16) {
-                pcmBuffer.putShort(sample)
-                if (!pcmBuffer.hasRemaining()) {
+                val pcmBuffer = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
+                for (sample in pcm16) {
+                    pcmBuffer.putShort(sample)
+                    if (!pcmBuffer.hasRemaining()) {
+                        out.write(pcmBuffer.array(), 0, pcmBuffer.position())
+                        pcmBuffer.clear()
+                    }
+                }
+
+                if (pcmBuffer.position() > 0) {
                     out.write(pcmBuffer.array(), 0, pcmBuffer.position())
                     pcmBuffer.clear()
                 }
             }
-
-            if (pcmBuffer.position() > 0) {
-                out.write(pcmBuffer.array(), 0, pcmBuffer.position())
-                pcmBuffer.clear()
+            if (outputFile.exists()) {
+                outputFile.delete()
             }
+            if (!tempFile.renameTo(outputFile)) {
+                tempFile.copyTo(outputFile, overwrite = true)
+                tempFile.delete()
+            }
+        } catch (t: Throwable) {
+            tempFile.delete()
+            throw t
         }
+        return pcm16
     }
 }
